@@ -18,12 +18,12 @@ const nextConfig: NextConfig = {
       },
     },
   },
-  /* the card experience is the whole site: the bare address opens it too */
+  /* the page used to live at /christmas-campaign inside the main website: old links still land here */
   async redirects() {
     return [
       {
-        source: "/",
-        destination: "/christmas-campaign",
+        source: "/christmas-campaign",
+        destination: "/",
         permanent: false,
       },
     ];

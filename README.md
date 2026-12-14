@@ -16,13 +16,13 @@ npm run dev:https
 The camera only works over https, so use `dev:https` and open the "Network" address it prints on
 a phone on the same Wi-Fi. `npm run dev` is enough for the opening screen and the preview.
 
-- `/christmas-campaign` is the experience. The bare address `/` redirects to it.
-- `/christmas-campaign?preview` shows the 3D scene without a camera (drag to rotate).
-- `/christmas-campaign?debug` outlines what the card tracker sees.
+- `/` is the experience. The old address `/christmas-campaign` redirects to it.
+- `/?preview` shows the 3D scene without a camera (drag to rotate).
+- `/?debug` outlines what the card tracker sees.
 
 ## Where things live
 
-- `app/christmas-campaign/`: the page and `christmas.css`
+- `app/page.tsx`, `app/christmas.css`: the page and its styles
 - `app/layout.tsx`, `app/globals.css`: fonts, brand colours, the button and the logo in the corner
 - `components/christmas/ChristmasExperience.tsx`: screens, camera permission, error messages, credits
 - `lib/christmas-ar/config.ts`: everything worth tuning, and the model paths
@@ -35,7 +35,7 @@ a phone on the same Wi-Fi. `npm run dev` is enough for the opening screen and th
 ## Hosting
 
 Any Next.js host works; on Vercel, import the repository and deploy with the defaults. The QR code
-on the card should point at `https://<your-domain>/christmas-campaign`.
+on the card should point at `https://<your-domain>/`.
 
 ## Credits
 
