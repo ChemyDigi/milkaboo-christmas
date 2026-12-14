@@ -18,7 +18,17 @@ a phone on the same Wi-Fi. `npm run dev` is enough for the opening screen and th
 
 - `/` is the experience. The old address `/christmas-campaign` redirects to it.
 - `/?preview` shows the 3D scene without a camera (drag to rotate).
-- `/?debug` outlines what the card tracker sees.
+- `/?debug` outlines what the card tracker sees, and shows whether the world lock is on.
+- `/?classic` switches the world lock off, to compare the scene with and without it.
+
+## World lock
+
+When the phone reports motion (iPhones ask the visitor once, on the "Open camera" tap), each
+sighting of the card is combined with the gyroscope so the scene is held still in the room rather
+than smoothed relative to the phone: it follows turns of the phone without trailing, wobbles less,
+and keeps its place for a few seconds when the card leaves the picture. It follows turning only; it
+cannot tell that the phone has been carried sideways while the card is out of view. Without motion
+sensors the older filter is used. Tunables are under `world` in `lib/christmas-ar/config.ts`.
 
 ## Where things live
 
@@ -29,6 +39,7 @@ a phone on the same Wi-Fi. `npm run dev` is enough for the opening screen and th
 - `lib/christmas-ar/cardTracker.ts`: finds the card's edges and works out its position
 - `lib/christmas-ar/scene.ts`: the 3D scene
 - `lib/christmas-ar/engine.ts`: camera frames in, rendered scene out
+- `lib/christmas-ar/worldLock.ts`, `gyro.ts`, `motionPermission.ts`: the world lock and its sensor
 - `lib/christmas-ar/preview.ts`: the `?preview` view
 - `public/christmas/models/`: the 3D models
 
