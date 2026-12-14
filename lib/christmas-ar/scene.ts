@@ -309,12 +309,12 @@ export async function createChristmasScene(): Promise<ChristmasScene> {
   table.rotation.x = Math.PI / 2;
   root.add(table);
 
-  /* ---------- soft, natural festive lighting with raking winter sun for 3D snow relief ---------- */
-  const hemi = new THREE.HemisphereLight("#f4f7fc", "#aeb9cc", 0.92);
+  /* ---------- environment-adaptive lighting (4 lean mobile-friendly PBR lights) ---------- */
+  const hemi = new THREE.HemisphereLight("#f4f7fc", "#d8d1c5", 0.95);
   table.add(hemi);
 
-  const keyLight = new THREE.DirectionalLight("#fff7eb", 1.42);
-  keyLight.position.set(-0.72, 0.88, 0.65);
+  const keyLight = new THREE.DirectionalLight("#fff7eb", 1.45);
+  keyLight.position.set(-0.68, 0.92, 0.58);
   keyLight.castShadow = true;
   keyLight.shadow.mapSize.set(1024, 1024);
   keyLight.shadow.camera.near = 0.1;
@@ -325,34 +325,17 @@ export async function createChristmasScene(): Promise<ChristmasScene> {
   keyLight.shadow.camera.bottom = -0.62;
   keyLight.shadow.bias = -0.0005;
   keyLight.shadow.normalBias = 0.016;
-  keyLight.shadow.radius = 3.0;
+  keyLight.shadow.radius = 2.6;
   table.add(keyLight);
 
-  /* gentle neutral-warm & neutral-cool rim fills for subtle depth without colour casts */
-  const pinkRim = new THREE.DirectionalLight("#f5e8ef", 0.26);
-  pinkRim.position.set(-0.9, 0.6, -0.75);
-  table.add(pinkRim);
-
-  const winterRim = new THREE.DirectionalLight("#e6eff7", 0.32);
-  winterRim.position.set(0.95, 0.72, -0.55);
-  table.add(winterRim);
-
-  /* subtle warm practical point lights: central tree, corner lanterns & top draped fairy garland */
-  const treeWarmLight = new THREE.PointLight("#ffe2b3", 0.55, 1.25, 1.6);
-  treeWarmLight.position.set(0, 0.22, -0.05);
+  /* 2 practical warm festive point lights (central tree/garland + foreground lanterns) */
+  const treeWarmLight = new THREE.PointLight("#ffe2b3", 0.62, 1.45, 1.5);
+  treeWarmLight.position.set(0, 0.28, -0.08);
   table.add(treeWarmLight);
 
-  const leftLanternLight = new THREE.PointLight("#ffd699", 0.45, 0.85, 1.7);
-  leftLanternLight.position.set(-0.33, 0.095, 0.17);
-  table.add(leftLanternLight);
-
-  const rightLanternLight = new THREE.PointLight("#ffd699", 0.45, 0.85, 1.7);
-  rightLanternLight.position.set(0.33, 0.095, 0.17);
-  table.add(rightLanternLight);
-
-  const topGarlandLight = new THREE.PointLight("#ffe6bd", 0.40, 1.45, 1.5);
-  topGarlandLight.position.set(0, 0.52, -0.26);
-  table.add(topGarlandLight);
+  const lanternWarmLight = new THREE.PointLight("#ffd699", 0.48, 1.15, 1.6);
+  lanternWarmLight.position.set(0, 0.11, 0.18);
+  table.add(lanternWarmLight);
 
   /* ---------- emissive materials for bulbs & central tree star topper ---------- */
   const baseMat = piece("tree").mesh.material as THREE.MeshStandardMaterial;
@@ -687,6 +670,9 @@ export async function createChristmasScene(): Promise<ChristmasScene> {
 
   const worldScale = new THREE.Vector3();
   const tintColor = new THREE.Color();
+  const skyColor = new THREE.Color();
+  const groundColor = new THREE.Color();
+  const shadowColor = new THREE.Color();
   let sparkDebt = 0;
   let twinkleDebt = 0;
   let sleighPopped = false;
@@ -705,30 +691,73 @@ export async function createChristmasScene(): Promise<ChristmasScene> {
     shadowCatcher.scale.set(1, fit, 1);
     for (const mixer of mixers) mixer.update(dt);
 
-    /* gently adapt scene lighting balance to real room brightness & warmth */
+    /* Real-time room environment adaptation (calibrated white balance, sky/ground bounce, light direction & shadow contrast) */
+    let dimGlowBoost = 1.0;
+    let shadowStrength = 0.25;
     if (ambientLight) {
-      const lumaScale = 0.90 + clamp01(ambientLight.luma) * 0.22;
-      const maxC = Math.max(0.01, ambientLight.r, ambientLight.g, ambientLight.b);
+      const luma = clamp01(ambientLight.luma);
+      const direct = clamp01(ambientLight.directness ?? 0.55);
+      const ir = ambientLight.illumR ?? 1;
+      const ig = ambientLight.illumG ?? 1;
+      const ib = ambientLight.illumB ?? 1;
+
+      /* Match key light colour temperature directly to the room's calibrated illuminant */
       tintColor.setRGB(
-        0.72 * 1.0 + 0.28 * (ambientLight.r / maxC),
-        0.72 * 0.97 + 0.28 * (ambientLight.g / maxC),
-        0.72 * 0.92 + 0.28 * (ambientLight.b / maxC),
+        0.38 * 1.0 + 0.62 * ir,
+        0.38 * 0.98 + 0.62 * ig,
+        0.38 * 0.95 + 0.62 * ib,
       );
       keyLight.color.copy(tintColor);
-      keyLight.intensity = 1.42 * lumaScale;
-      hemi.intensity = 0.90 * lumaScale;
+
+      /* Steer key light direction smoothly toward the brightest side of the real room */
+      const lx = Math.max(-0.85, Math.min(0.85, (ambientLight.lightDirX ?? -0.35) * 0.95));
+      const lz = Math.max(-0.55, Math.min(0.75, 0.42 - (ambientLight.lightDirY ?? 0.2) * 0.55));
+      keyLight.position.set(lx, 0.96, lz);
+
+      /* Balance directional sun vs. diffuse room bounce based on room brightness & directness */
+      const brightness = 0.58 + luma * 0.62;
+      keyLight.intensity = brightness * (1.05 + direct * 0.65);
+
+      /* Hemisphere sky from surrounding room camera pixels, ground bounce from the real cream card paper */
+      const rR = ambientLight.roomR ?? ambientLight.r;
+      const rG = ambientLight.roomG ?? ambientLight.g;
+      const rB = ambientLight.roomB ?? ambientLight.b;
+      skyColor.setRGB(
+        clamp01(0.45 * ir + 0.55 * (0.45 + rR * 0.55)),
+        clamp01(0.45 * ig + 0.55 * (0.45 + rG * 0.55)),
+        clamp01(0.45 * ib + 0.55 * (0.45 + rB * 0.55)),
+      );
+      groundColor.setRGB(
+        clamp01(ambientLight.r * 0.88),
+        clamp01(ambientLight.g * 0.88),
+        clamp01(ambientLight.b * 0.88),
+      );
+      hemi.color.copy(skyColor);
+      hemi.groundColor.copy(groundColor);
+      hemi.intensity = brightness * (0.85 + (1 - direct) * 0.35);
+
+      /* Adapt snow tint subtly to real room white balance so snow blends naturally with the card paper */
+      snowLayer.setEnvironment(ir, ig, ib, luma);
+
+      /* Ground shadow colour matches darkened room-lit paper (never artificial purple on warm paper) */
+      shadowColor.setRGB(
+        clamp01(0.14 + (1 - ib) * 0.12),
+        clamp01(0.14 + (1 - ib) * 0.08),
+        clamp01(0.20 + (ib - ir) * 0.10),
+      );
+      shadowCatcherMat.color.copy(shadowColor);
+      shadowStrength = 0.17 + direct * 0.15;
+
+      /* In a cozy dim room, practical fairy lights & star glow slightly warmer and more vividly */
+      dimGlowBoost = 1.0 + Math.max(0, 0.72 - luma) * 0.75;
     }
 
-    /* warm cosy point lights breathing softly like real candlelight & lanterns */
-    const lit = clamp01(presence * 2.1);
-    treeWarmLight.intensity = lit * (0.55 + 0.12 * Math.sin(time * 2.8));
-    treeWarmLight.position.z = -0.05 * fit;
-    leftLanternLight.intensity = lit * (0.45 + 0.08 * Math.sin(time * 5.2 + 0.7) + 0.04 * Math.sin(time * 11.3));
-    leftLanternLight.position.z = 0.17 * fit;
-    rightLanternLight.intensity = lit * (0.45 + 0.08 * Math.sin(time * 4.7 + 2.4) + 0.04 * Math.sin(time * 10.7));
-    rightLanternLight.position.z = 0.17 * fit;
-    topGarlandLight.intensity = lit * (0.40 + 0.08 * Math.sin(time * 2.4 + 1.5));
-    topGarlandLight.position.set(0, topGarlandY(0, fit) - 0.04, -HZ * fit * 0.86);
+    /* warm cosy practical point lights breathing softly like real candlelight & lanterns */
+    const lit = clamp01(presence * 2.1) * dimGlowBoost;
+    treeWarmLight.intensity = lit * (0.62 + 0.12 * Math.sin(time * 2.8));
+    treeWarmLight.position.z = -0.08 * fit;
+    lanternWarmLight.intensity = lit * (0.48 + 0.09 * Math.sin(time * 4.9 + 0.7) + 0.04 * Math.sin(time * 10.9));
+    lanternWarmLight.position.z = 0.18 * fit;
 
     /* scale point sizes to the card's current world size */
     root.getWorldScale(worldScale);
@@ -825,11 +854,11 @@ export async function createChristmasScene(): Promise<ChristmasScene> {
 
     const shadowAlpha = clamp01(presence * 2.8);
     aoMaterial.opacity = shadowAlpha * 0.85;
-    shadowCatcherMat.opacity = 0.24 * shadowAlpha;
+    shadowCatcherMat.opacity = shadowStrength * shadowAlpha;
 
-    /* softly glowing bulbs & golden star */
-    bulbGlow.emissiveIntensity = t < 0.5 ? 0.45 : 1.0 + 0.28 * Math.sin(time * 3.4);
-    starGlow.emissiveIntensity = 0.70 + 0.25 * Math.sin(time * 4.2);
+    /* softly glowing bulbs & golden star (stand out even more vividly in dim cozy rooms) */
+    bulbGlow.emissiveIntensity = (t < 0.5 ? 0.45 : 1.0 + 0.28 * Math.sin(time * 3.4)) * dimGlowBoost;
+    starGlow.emissiveIntensity = (0.72 + 0.25 * Math.sin(time * 4.2)) * dimGlowBoost;
 
     /* 4 corner anchor brackets shimmer crisply on lock-in, then fade out */
     cornerAnchors.update(time, t, fit);
@@ -884,12 +913,13 @@ export async function createChristmasScene(): Promise<ChristmasScene> {
 type SnowLayer = {
   group: THREE.Group;
   update(grown: number, fit: number): void;
+  setEnvironment(illumR: number, illumG: number, illumB: number, luma: number): void;
   dispose(): void;
 };
 
 function createSnowLayer(): SnowLayer {
-  const segX = 84;
-  const segZ = 60;
+  const segX = 56;
+  const segZ = 40;
   const cols = segX + 1;
   const rows = segZ + 1;
   const vertCount = cols * rows;
@@ -987,18 +1017,15 @@ function createSnowLayer(): SnowLayer {
   geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
 
   const { normalMap, roughnessMap } = createSnowSurfaceTextures();
-  const mat = new THREE.MeshPhysicalMaterial({
-    color: "#e9eff7",
+  const mat = new THREE.MeshStandardMaterial({
+    color: "#eef2f8",
     vertexColors: true,
-    roughness: 0.92,
+    roughness: 0.90,
     roughnessMap,
     normalMap,
     normalScale: new THREE.Vector2(0.95, 0.95),
     metalness: 0.0,
-    sheen: 0.35,
-    sheenRoughness: 0.62,
-    sheenColor: new THREE.Color("#f0f7ff"),
-    envMapIntensity: 0.65,
+    envMapIntensity: 0.55,
   });
 
   const snowMesh = new THREE.Mesh(geo, mat);
@@ -1110,6 +1137,14 @@ function createSnowLayer(): SnowLayer {
       group.visible = grown > 0.005;
       const xy = 0.88 + 0.12 * grown;
       group.scale.set(xy, Math.max(0.001, grown), xy * fit);
+    },
+    setEnvironment(illumR, illumG, illumB, luma) {
+      /* Blend snow colour gently with real room white balance so snow blends naturally onto the card paper */
+      const r = 0.93 * (0.55 + 0.45 * illumR);
+      const g = 0.95 * (0.55 + 0.45 * illumG);
+      const b = 0.98 * (0.55 + 0.45 * illumB);
+      mat.color.setRGB(clamp01(r), clamp01(g), clamp01(b));
+      mat.envMapIntensity = 0.32 + clamp01(luma) * 0.38;
     },
     dispose() {
       geo.dispose();

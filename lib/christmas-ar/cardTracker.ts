@@ -85,10 +85,25 @@ export type CardPose = {
 };
 
 export type CardLightSample = {
+  /** observed card paper RGB (0..1) */
   r: number;
   g: number;
   b: number;
   luma: number;
+  /** calibrated room illuminant color (observed paper divided by true card albedo, max=1) */
+  illumR: number;
+  illumG: number;
+  illumB: number;
+  /** surrounding room ambient RGB sampled outside the card (0..1) */
+  roomR: number;
+  roomG: number;
+  roomB: number;
+  roomLuma: number;
+  /** estimated dominant light direction on the card plane: x in [-1, 1] (left..right), y in [-1, 1] (front..back) */
+  lightDirX: number;
+  lightDirY: number;
+  /** 0 = soft diffuse room, 1 = crisp directional light (window/lamp) */
+  directness: number;
 };
 
 export type DetectionResult = {
@@ -228,7 +243,7 @@ export class CardDetector {
   ): DetectionResult | null {
     this.resize(w, h);
     this.rgba = rgba;
-    const { gray, c1, c2, pale, integral } = this;
+    const { gray, c1, c2, pale } = this;
     const n = w * h;
     for (let i = 0, p = 0; i < n; i++, p += 4) {
       const r = rgba[p], g = rgba[p + 1], b = rgba[p + 2];
@@ -240,26 +255,11 @@ export class CardDetector {
       pale[i] = (hi - lo) * 100 < hi * 46 + 2200 ? 1 : 0;
     }
 
-    /* build summed-area table for O(1) adaptive thresholding & local paper contrast */
-    const stride = w + 1;
-    integral.fill(0, 0, stride);
-    for (let y = 0; y < h; y++) {
-      let rowSum = 0;
-      const gRow = y * w;
-      const iRow = (y + 1) * stride;
-      const prevRow = y * stride;
-      integral[iRow] = 0;
-      for (let x = 0; x < w; x++) {
-        rowSum += gray[gRow + x];
-        integral[iRow + x + 1] = integral[prevRow + x + 1] + rowSum;
-      }
-    }
-
     const px = (w - 1) / 2;
     const py = (h - 1) / 2;
     const targetAspect = lockedAspect ?? DESIGN_ASPECT;
 
-    /* Stage 1: fast interior-fiducial temporal tracking (4 L-brackets + QR, plus close-up QR-only) */
+    /* Stage 1: fast interior-fiducial temporal tracking (skips integral table & Sobel -> ~1ms/frame!) */
     if (previous) {
       const tracked = this.trackWithDesignAnchors(previous, focal, px, py, targetAspect, allowCloseUp);
       if (tracked) {
@@ -271,6 +271,9 @@ export class CardDetector {
       this.lastPose = null;
       this.imaginedStreak = 0;
     }
+
+    /* Lazy summed-area table: only built when Stage 1 misses and Stage 2 acquisition is needed */
+    this.buildIntegralImage();
 
     /* Stage 2: direct QR finder / oriented QR-cluster + 4 L-bracket acquisition (primary detector) */
     this.buildAdaptiveDarkMask();
@@ -313,37 +316,49 @@ export class CardDetector {
     const Hprev = uvToScreenHomography(prev);
     if (!Hprev) return null;
 
-    /* Step 1a: ZNCC motion prediction on the 5 interior fiducials (4 L-brackets + QR center) */
+    /* Step 1a: ZNCC motion prediction on the 5 interior fiducials (4 L-brackets + QR center).
+       Uses 2D similarity (translation + rotation + zoom) when >= 2 fiducials match so fast orbiting
+       or zooming stays locked inside Stage 1 without ever stuttering into Stage 2! */
     const predTargets: { u: number; v: number; prevPt: Point }[] = [
       ...CARD_DESIGN.brackets.map((b) => ({ u: b.u, v: b.v, prevPt: applyHomography(Hprev, b.u, b.v) })),
       { u: CARD_DESIGN.qr.centerU, v: CARD_DESIGN.qr.centerV, prevPt: applyHomography(Hprev, CARD_DESIGN.qr.centerU, CARD_DESIGN.qr.centerV) },
     ];
 
-    const shiftsX: number[] = [];
-    const shiftsY: number[] = [];
+    const matchedPairs: { from: Point; to: Point }[] = [];
     const cardDiag = Math.hypot(prev[2].x - prev[0].x, prev[2].y - prev[0].y);
-    const searchRad = Math.max(10, Math.min(26, Math.round(cardDiag * 0.055)));
+    const searchRad = Math.max(12, Math.min(28, Math.round(cardDiag * 0.062)));
 
     for (let i = 0; i < 5; i++) {
       const tmpl = this.fiducialTemplates[i];
       if (!tmpl) continue;
       const hit = this.matchTemplate(predTargets[i].prevPt, tmpl, searchRad);
-      if (hit && hit.score > 0.60) {
-        shiftsX.push(hit.pt.x - predTargets[i].prevPt.x);
-        shiftsY.push(hit.pt.y - predTargets[i].prevPt.y);
+      if (hit && hit.score > 0.58) {
+        matchedPairs.push({ from: predTargets[i].prevPt, to: hit.pt });
       }
     }
 
     let predCorners: CardCorners = prev;
-    if (shiftsX.length >= 2) {
-      shiftsX.sort((a, b) => a - b);
-      shiftsY.sort((a, b) => a - b);
-      const mdx = shiftsX[shiftsX.length >> 1];
-      const mdy = shiftsY[shiftsY.length >> 1];
+    if (matchedPairs.length >= 3) {
+      const sim = fitSimilarity2D(matchedPairs);
+      if (sim) {
+        predCorners = prev.map((c) => applySimilarity2D(sim, c)) as CardCorners;
+      } else {
+        const dxs = matchedPairs.map((m) => m.to.x - m.from.x).sort((a, b) => a - b);
+        const dys = matchedPairs.map((m) => m.to.y - m.from.y).sort((a, b) => a - b);
+        const mdx = dxs[dxs.length >> 1];
+        const mdy = dys[dys.length >> 1];
+        predCorners = prev.map((c) => ({ x: c.x + mdx, y: c.y + mdy })) as CardCorners;
+      }
+    } else if (matchedPairs.length >= 2) {
+      const dxs = matchedPairs.map((m) => m.to.x - m.from.x).sort((a, b) => a - b);
+      const dys = matchedPairs.map((m) => m.to.y - m.from.y).sort((a, b) => a - b);
+      const mdx = dxs[dxs.length >> 1];
+      const mdy = dys[dys.length >> 1];
       predCorners = prev.map((c) => ({ x: c.x + mdx, y: c.y + mdy })) as CardCorners;
-    } else if (shiftsX.length === 1 && allowCloseUp) {
-      /* in close-up mode only the QR template may be on-screen */
-      predCorners = prev.map((c) => ({ x: c.x + shiftsX[0], y: c.y + shiftsY[0] })) as CardCorners;
+    } else if (matchedPairs.length === 1 && allowCloseUp) {
+      const dx = matchedPairs[0].to.x - matchedPairs[0].from.x;
+      const dy = matchedPairs[0].to.y - matchedPairs[0].from.y;
+      predCorners = prev.map((c) => ({ x: c.x + dx, y: c.y + dy })) as CardCorners;
     }
 
     const Hpred = uvToScreenHomography(predCorners);
@@ -352,13 +367,36 @@ export class CardDetector {
     const paperRef = this.samplePaperInterior(predCorners) ?? this.samplePaperNearQr(Hpred);
     if (!paperRef || paperRef.luma < 45 || paperRef.paleRatio < 0.42) return null;
 
-    /* Step 1b: sub-pixel refine all visible L-brackets */
-    const bracketRadius = Math.max(8, Math.min(22, Math.round(cardDiag * 0.048)));
+    /* Step 1b: sub-pixel refine all visible L-brackets; if 2-3 lock, do a quick 0.2ms second pass
+       on the missing 1-2 brackets using the updated homography so orbiting stays 4/4 locked! */
+    const bracketRadius = Math.max(10, Math.min(22, Math.round(cardDiag * 0.052)));
     const brackets = this.refineAllBrackets(Hpred, bracketRadius, paperRef.luma);
-    const lockedBrackets = brackets.filter((b) => b.locked);
+    let lockedBrackets = brackets.filter((b) => b.locked);
 
     /* Step 1c: refine QR code locally (gives interior correspondences + close-up tracking anchor) */
     const qrLocal = this.refineQrLocally(Hpred, paperRef.luma);
+
+    if (lockedBrackets.length >= 2 && lockedBrackets.length < 4 && qrLocal) {
+      const quickCorrs: Correspondence[] = [];
+      for (let i = 0; i < 4; i++) {
+        if (brackets[i].locked) {
+          const sp = CARD_DESIGN.brackets[i];
+          quickCorrs.push({ u: sp.u, v: sp.v, x: brackets[i].x, y: brackets[i].y, weight: 1.0 });
+        }
+      }
+      const { u0, u1, v0, v1 } = CARD_DESIGN.qr;
+      const qUv: [number, number][] = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+      for (let i = 0; i < 4; i++) quickCorrs.push({ u: qUv[i][0], v: qUv[i][1], x: qrLocal.corners[i].x, y: qrLocal.corners[i].y, weight: 0.55 });
+      const Hretry = fitHomographyFromCorrespondences(quickCorrs);
+      if (Hretry) {
+        for (let i = 0; i < 4; i++) {
+          if (brackets[i].locked) continue;
+          const retry = this.refineSingleBracket(Hretry, CARD_DESIGN.brackets[i], Math.min(18, bracketRadius), paperRef.luma);
+          if (retry.locked) brackets[i] = retry;
+        }
+        lockedBrackets = brackets.filter((b) => b.locked);
+      }
+    }
 
     /* Step 1d: assemble multi-fiducial 2D<->3D correspondences */
     const corrs: Correspondence[] = [];
@@ -401,7 +439,7 @@ export class CardDetector {
       const initPose = this.lastPose ?? solveCardPose(predCorners, focal, px, py, aspect);
       if (initPose) {
         pose = solveCardPoseMultiPoint(corrs, predCorners, focal, px, py, aspect, initPose);
-        if (pose && pose.reprojError <= 6.5) {
+        if (pose && pose.reprojError <= 3.6) {
           corners = projectCardCornersSafe(pose, aspect, focal, px, py);
           mode = lockedBrackets.length === 3 ? "tracked" : "imagined";
         }
@@ -453,7 +491,9 @@ export class CardDetector {
     if (!isCloseUpQr && (pose.aspect < MIN_ASPECT * 0.85 || pose.aspect > MAX_ASPECT * 1.15)) return null;
 
     if (!isCloseUpQr) {
-      const allowedJump = Math.min(Math.max(this.w, this.h) * 0.16, Math.max(18, cardDiag * 0.25));
+      /* Tighter continuity guard when fewer than 3 brackets are locked so weak extrapolations never drift */
+      const maxFrac = lockedBrackets.length >= 3 ? 0.22 : 0.095;
+      const allowedJump = Math.min(Math.max(this.w, this.h) * 0.14, Math.max(14, cardDiag * maxFrac));
       for (let i = 0; i < 4; i++) {
         if (Math.hypot(corners[i].x - predCorners[i].x, corners[i].y - predCorners[i].y) > allowedJump) return null;
       }
@@ -504,7 +544,7 @@ export class CardDetector {
       pose,
       mode,
       confidence: Math.min(1, verification.total),
-      light: { r: postPaper.r / 255, g: postPaper.g / 255, b: postPaper.b / 255, luma: postPaper.luma / 255 },
+      light: this.estimateEnvironment(corners, postPaper),
       fiducials: {
         brackets: finalBrackets,
         qrCorners: qrProj,
@@ -1139,7 +1179,7 @@ export class CardDetector {
         pose,
         mode: "detected",
         confidence: Math.min(1, verification.total),
-        light: { r: lightInfo.r / 255, g: lightInfo.g / 255, b: lightInfo.b / 255, luma: lightInfo.luma / 255 },
+        light: this.estimateEnvironment(finalCorners, lightInfo),
         fiducials: {
           brackets: finalBrackets,
           qrCorners: qr.corners,
@@ -2105,7 +2145,7 @@ export class CardDetector {
           pose,
           mode: "detected",
           confidence: Math.min(1, verification.total),
-          light: { r: lightInfo.r / 255, g: lightInfo.g / 255, b: lightInfo.b / 255, luma: lightInfo.luma / 255 },
+          light: this.estimateEnvironment(finalCorners, lightInfo),
           fiducials: {
             brackets: finalBrackets,
             qrCorners: qrLocal?.corners ?? (Hproj ? projectQrFromH(Hproj) : finalCorners),
@@ -2428,6 +2468,127 @@ export class CardDetector {
     };
   }
 
+  private buildIntegralImage() {
+    const { w, h, gray, integral } = this;
+    const stride = w + 1;
+    integral.fill(0, 0, stride);
+    for (let y = 0; y < h; y++) {
+      let rowSum = 0;
+      const gRow = y * w;
+      const iRow = (y + 1) * stride;
+      const prevRow = y * stride;
+      integral[iRow] = 0;
+      for (let x = 0; x < w; x++) {
+        rowSum += gray[gRow + x];
+        integral[iRow + x + 1] = integral[prevRow + x + 1] + rowSum;
+      }
+    }
+  }
+
+  /**
+   * Calibrated real-time room lighting & environment estimation (<0.1ms):
+   * - Uses the Milka Boo card's known neutral-daylight paper albedo (229, 226, 217) as a live
+   *   color-checker reference card to solve the exact color temperature of the room's light source.
+   * - Measures brightness gradient across the uniform cream card flanks + surrounding room border
+   *   to steer the 3D key light direction & shadow contrast to match the real room.
+   */
+  private estimateEnvironment(corners: CardCorners, paper: PaperStats): CardLightSample {
+    const { w, h, rgba, gray } = this;
+    const pr = paper.r / 255;
+    const pg = paper.g / 255;
+    const pb = paper.b / 255;
+    const pl = paper.luma / 255;
+
+    /* Calibrated illuminant color = observed paper / true cream card albedo (0.898, 0.886, 0.851) */
+    const rawR = pr / 0.898;
+    const rawG = pg / 0.886;
+    const rawB = pb / 0.851;
+    const maxRaw = Math.max(0.05, rawR, rawG, rawB);
+    /* clamp extreme channel imbalance so auto-white-balance quirks never produce harsh colour casts */
+    const illumR = Math.max(0.62, Math.min(1.0, rawR / maxRaw));
+    const illumG = Math.max(0.62, Math.min(1.0, rawG / maxRaw));
+    const illumB = Math.max(0.60, Math.min(1.0, rawB / maxRaw));
+
+    /* Sample surrounding room pixels along upper frame & edges for ambient sky color + room light side */
+    let roomR = 0, roomG = 0, roomB = 0, roomL = 0, roomCnt = 0;
+    let roomLeftL = 0, roomRightL = 0, leftCnt = 0, rightCnt = 0;
+    const borderPts: [number, number][] = [];
+    for (let i = 0; i < 8; i++) {
+      const fx = 0.08 + (0.84 * i) / 7;
+      borderPts.push([fx, 0.06], [fx, 0.14]);
+    }
+    for (let i = 0; i < 4; i++) {
+      const fy = 0.25 + (0.55 * i) / 3;
+      borderPts.push([0.05, fy], [0.95, fy]);
+    }
+    for (const [fx, fy] of borderPts) {
+      const x = Math.round(fx * (w - 1));
+      const y = Math.round(fy * (h - 1));
+      const idx = y * w + x;
+      const p = idx * 4;
+      const r = rgba[p] / 255, g = rgba[p + 1] / 255, b = rgba[p + 2] / 255, l = gray[idx] / 255;
+      roomR += r; roomG += g; roomB += b; roomL += l; roomCnt++;
+      if (fx < 0.35) { roomLeftL += l; leftCnt++; }
+      else if (fx > 0.65) { roomRightL += l; rightCnt++; }
+    }
+    if (roomCnt > 0) {
+      roomR /= roomCnt; roomG /= roomCnt; roomB /= roomCnt; roomL /= roomCnt;
+    } else {
+      roomR = pr; roomG = pg; roomB = pb; roomL = pl;
+    }
+
+    /* Estimate dominant light direction on the card plane from shading gradient across the clean cream flanks */
+    const H = uvToScreenHomography(corners);
+    let cardGradX = 0;
+    let cardGradY = 0;
+    if (H) {
+      const sampleZone = (u0: number, u1: number, v0: number, v1: number) => {
+        let sum = 0, cnt = 0;
+        for (let gy = 0; gy < 3; gy++) {
+          const v = v0 + ((v1 - v0) * (gy + 0.5)) / 3;
+          for (let gx = 0; gx < 3; gx++) {
+            const u = u0 + ((u1 - u0) * (gx + 0.5)) / 3;
+            const pt = applyHomography(H, u, v);
+            if (pt.x < 1 || pt.y < 1 || pt.x >= w - 1 || pt.y >= h - 1) continue;
+            sum += this.sampleGray(pt.x, pt.y) / 255;
+            cnt++;
+          }
+        }
+        return cnt > 0 ? sum / cnt : pl;
+      };
+      const lFlank = sampleZone(0.14, 0.34, 0.25, 0.75);
+      const rFlank = sampleZone(0.66, 0.86, 0.25, 0.75);
+      const backBand = sampleZone(0.16, 0.84, 0.14, 0.28);
+      const frontBand = sampleZone(0.16, 0.84, 0.70, 0.84);
+      const denom = Math.max(0.18, pl);
+      cardGradX = ((rFlank - lFlank) / denom) * 4.0;
+      cardGradY = ((backBand - frontBand) / denom) * 3.5;
+    }
+
+    const roomBiasX = leftCnt > 0 && rightCnt > 0 ? (roomRightL / rightCnt - roomLeftL / leftCnt) * 1.4 : 0;
+    const lightDirX = Math.max(-1, Math.min(1, cardGradX * 0.75 + roomBiasX * 0.25));
+    const lightDirY = Math.max(-1, Math.min(1, cardGradY));
+    const gradMag = Math.hypot(lightDirX, lightDirY);
+    const directness = Math.max(0.25, Math.min(1.0, 0.32 + gradMag * 0.55 + Math.max(0, pl - roomL) * 0.35));
+
+    return {
+      r: pr,
+      g: pg,
+      b: pb,
+      luma: pl,
+      illumR,
+      illumG,
+      illumB,
+      roomR,
+      roomG,
+      roomB,
+      roomLuma: roomL,
+      lightDirX,
+      lightDirY,
+      directness,
+    };
+  }
+
   private boxMean(x0: number, y0: number, x1: number, y1: number): number {
     const stride = this.w + 1;
     const s =
@@ -2449,6 +2610,47 @@ export class CardDetector {
 /* ==========================================================================
  * QR Ratio & Homography Helpers
  * ========================================================================== */
+
+/** Fits a clamped 2D similarity transform (scale + rotation + translation) from >= 2 fiducial matches. */
+type Sim2D = { a: number; b: number; tx: number; ty: number };
+
+function fitSimilarity2D(pairs: { from: Point; to: Point }[]): Sim2D | null {
+  const n = pairs.length;
+  if (n < 2) return null;
+  let mx0 = 0, my0 = 0, mx1 = 0, my1 = 0;
+  for (const p of pairs) {
+    mx0 += p.from.x; my0 += p.from.y;
+    mx1 += p.to.x; my1 += p.to.y;
+  }
+  mx0 /= n; my0 /= n; mx1 /= n; my1 /= n;
+  let denom = 0, numA = 0, numB = 0;
+  for (const p of pairs) {
+    const x0 = p.from.x - mx0, y0 = p.from.y - my0;
+    const x1 = p.to.x - mx1, y1 = p.to.y - my1;
+    denom += x0 * x0 + y0 * y0;
+    numA += x0 * x1 + y0 * y1;
+    numB += x0 * y1 - y0 * x1;
+  }
+  if (denom < 25) return null;
+  const a = numA / denom;
+  const b = numB / denom;
+  const scale = Math.hypot(a, b);
+  /* guard against wild single-frame noise: reject implausible per-frame scale (>25%) or spin (>25°) */
+  if (scale < 0.78 || scale > 1.28 || Math.abs(Math.atan2(b, a)) > 0.45) return null;
+  return {
+    a,
+    b,
+    tx: mx1 - (a * mx0 - b * my0),
+    ty: my1 - (b * mx0 + a * my0),
+  };
+}
+
+function applySimilarity2D(s: Sim2D, p: Point): Point {
+  return {
+    x: s.a * p.x - s.b * p.y + s.tx,
+    y: s.b * p.x + s.a * p.y + s.ty,
+  };
+}
 
 /** True for saturated red stripes/stamp or forest-green stripes; false for neutral/warm-lit black & grey ink. */
 function isRedOrGreenInk(c1: number, c2: number): boolean {

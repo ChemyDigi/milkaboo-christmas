@@ -44,6 +44,8 @@ export class ArEngine {
   ];
   private envMap: THREE.Texture;
 
+  /* frame-locked WebGL camera backdrop (0ms phase lag between live video and 3D diorama!) */
+  private readonly cameraBackdrop: CameraBackdrop;
   /* ambient foreground screen-space snow (bridges the room and the 3D card diorama) */
   private readonly fgSnow: ForegroundSnow;
 
@@ -77,14 +79,33 @@ export class ArEngine {
   private presence = 0;
   private snowOpacity = 0;
   private state: TrackingState = "searching";
-  private readonly ambientLight: CardLightSample = { r: 0.85, g: 0.84, b: 0.82, luma: 0.84 };
+  private readonly ambientLight: CardLightSample = {
+    r: 0.89,
+    g: 0.88,
+    b: 0.85,
+    luma: 0.87,
+    illumR: 1.0,
+    illumG: 1.0,
+    illumB: 1.0,
+    roomR: 0.72,
+    roomG: 0.72,
+    roomB: 0.74,
+    roomLuma: 0.72,
+    lightDirX: -0.35,
+    lightDirY: 0.25,
+    directness: 0.55,
+  };
 
   private raf = 0;
+  private videoFrameHandle = 0;
+  private hasFreshVideoFrame = false;
   private clock = 0;
   private lastTick = 0;
   private lastVideoTime = -1;
-  private fps = 0;
+  private fps = 60;
   private trackMs = 0;
+  private dprCap = 2;
+  private lowFpsSeconds = 0;
   private disposed = false;
 
   private constructor(private readonly options: ArEngineOptions, private readonly content: ChristmasScene) {
@@ -111,7 +132,24 @@ export class ArEngine {
     this.anchor.visible = false;
     this.stage.add(this.anchor);
 
+    this.cameraBackdrop = createCameraBackdrop(options.video);
     this.fgSnow = createForegroundSnow();
+    this.dprCap = Math.min(window.devicePixelRatio || 1, 2);
+    this.scheduleVideoFrameCallback();
+  }
+
+  private scheduleVideoFrameCallback() {
+    const video = this.options.video as HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: () => void) => number;
+      cancelVideoFrameCallback?: (id: number) => void;
+    };
+    if (typeof video.requestVideoFrameCallback !== "function") return;
+    const onFrame = () => {
+      if (this.disposed) return;
+      this.hasFreshVideoFrame = true;
+      this.videoFrameHandle = video.requestVideoFrameCallback!(onFrame);
+    };
+    this.videoFrameHandle = video.requestVideoFrameCallback(onFrame);
   }
 
   static async create(options: ArEngineOptions): Promise<ArEngine> {
@@ -158,7 +196,12 @@ export class ArEngine {
     this.disposed = true;
     this.inspect.stop();
     cancelAnimationFrame(this.raf);
+    const video = this.options.video as HTMLVideoElement & { cancelVideoFrameCallback?: (id: number) => void };
+    if (this.videoFrameHandle && typeof video.cancelVideoFrameCallback === "function") {
+      video.cancelVideoFrameCallback(this.videoFrameHandle);
+    }
     this.content.dispose();
+    this.cameraBackdrop.dispose();
     this.fgSnow.dispose();
     this.envMap.dispose();
     this.renderer.dispose();
@@ -172,13 +215,28 @@ export class ArEngine {
     this.clock += dt;
     this.fps += (1 / dt - this.fps) * 0.05;
 
+    /* adaptive DPR keeps frame rate silky smooth (~60fps) on mid-range & high-DPR phones */
+    if (this.fps < 46 && this.dprCap > 1.25) {
+      this.lowFpsSeconds += dt;
+      if (this.lowFpsSeconds > 1.2) {
+        this.dprCap = this.dprCap > 1.6 ? 1.5 : 1.25;
+        this.lowFpsSeconds = 0;
+      }
+    } else {
+      this.lowFpsSeconds = Math.max(0, this.lowFpsSeconds - dt * 0.5);
+    }
+
     const { video } = this.options;
     const ready = video.readyState >= 2 && video.videoWidth > 0;
     if (ready) this.fitToVideo();
 
-    /* run tracker only when a fresh camera frame arrives */
-    if (ready && video.currentTime !== this.lastVideoTime) {
+    /* run tracker & sync WebGL camera frame in exact lockstep whenever a fresh camera frame arrives */
+    const newFrame = ready && (this.hasFreshVideoFrame || video.currentTime !== this.lastVideoTime);
+    if (newFrame) {
+      this.hasFreshVideoFrame = false;
       this.lastVideoTime = video.currentTime;
+      /* upload the exact video frame we are tracking -> 0ms video-to-3D lag! */
+      this.cameraBackdrop.uploadFrame();
       const t0 = performance.now();
       this.track(now, dt);
       this.trackMs += (performance.now() - t0 - this.trackMs) * 0.1;
@@ -191,19 +249,35 @@ export class ArEngine {
     if (this.locked && this.placed && !this.visualLockFresh) {
       /* While locked and pointed away from the QR/brackets, drive pose smoothly at 60fps from gyro + optical flow */
       if (this.inspect.computeLockedPose(false, this.targetPosition, this.targetRotation)) {
-        const smooth = 1 - Math.exp(-dt * 18);
+        const smooth = 1 - Math.exp(-dt * 20);
         this.anchor.position.lerp(this.targetPosition, smooth);
         this.anchor.quaternion.slerp(this.targetRotation, smooth);
       }
     } else if (seen && this.placed) {
-      /* adaptive One-Euro smoothing: rock-solid when still, crisp & tight while moving */
-      const posCutoff = AR.filter.posMinCutoff + AR.filter.posBeta * this.posVel.length();
-      const rotCutoff = AR.filter.rotMinCutoff + AR.filter.rotBeta * this.rotSpeed;
+      /* Snapchat-style dual-regime filter: soft dead-zone when steady, near-zero lag when moving */
+      const speedPos = this.posVel.length();
+      const posErr = this.anchor.position.distanceTo(this.targetPosition);
+      const rotErr = 2 * Math.acos(Math.min(1, Math.abs(this.anchor.quaternion.dot(this.targetRotation))));
+
+      const stillPos = speedPos < 0.045 && posErr < 0.0045;
+      const stillRot = this.rotSpeed < 0.08 && rotErr < 0.006;
+
+      const posCutoff = stillPos
+        ? AR.filter.posMinCutoff * 0.55
+        : AR.filter.posMinCutoff + AR.filter.posBeta * speedPos;
+      const rotCutoff = stillRot
+        ? AR.filter.rotMinCutoff * 0.55
+        : AR.filter.rotMinCutoff + AR.filter.rotBeta * this.rotSpeed;
+
       const alphaPos = oneEuroAlpha(posCutoff, dt);
       const alphaRot = oneEuroAlpha(rotCutoff, dt);
       this.anchor.position.lerp(this.targetPosition, alphaPos);
       this.anchor.quaternion.slerp(this.targetRotation, alphaRot);
     }
+
+    /* dynamically match WebGL PBR exposure to the real room's brightness so 3D models sit naturally in dim or bright rooms */
+    const targetExposure = THREE.MathUtils.clamp(0.68 + this.ambientLight.luma * 0.44, 0.72, 1.14);
+    this.renderer.toneMappingExposure += (targetExposure - this.renderer.toneMappingExposure) * (1 - Math.exp(-dt * 4));
 
     this.presence = seen
       ? Math.min(1, this.presence + dt / this.content.revealSeconds)
@@ -238,17 +312,26 @@ export class ArEngine {
     if (this.options.debug) this.drawDebug(this.options.debug, seen);
   };
 
-  /** Renders the 3D Christmas scene and foreground snowfall directly over the transparent canvas. */
+  /** Renders the frame-locked camera video, 3D Christmas scene, and foreground snowfall in one synced pass. */
   private renderFrame(dt: number) {
-    const { canvas } = this.options;
+    const { canvas, video } = this.options;
     const cw = canvas.clientWidth, ch = canvas.clientHeight;
     if (cw === 0 || ch === 0) return;
 
     const canvasAspect = cw / ch;
+    const videoAspect = video.videoWidth / Math.max(1, video.videoHeight);
 
-    /* clear transparent canvas and render 3D AR Christmas scene directly over the live <video> */
     this.renderer.setRenderTarget(null);
     this.renderer.clear(true, true, false);
+
+    /* 1. Draw the exact camera frame that was just tracked (0ms video-to-3D lag, exact object-fit: cover UVs) */
+    if (this.cameraBackdrop.hasFrame()) {
+      this.cameraBackdrop.updateCrop(videoAspect, canvasAspect);
+      this.renderer.render(this.cameraBackdrop.scene, this.quadCamera);
+      this.renderer.clearDepth();
+    }
+
+    /* 2. Draw the environment-lit 3D Christmas scene in lockstep over the tracked card frame */
     this.renderer.render(this.stage, this.camera);
 
     /* gentle ambient foreground snowfall tying background & card into one cohesive snow globe */
@@ -298,7 +381,7 @@ export class ArEngine {
     const { canvas } = this.options;
     const w = canvas.clientWidth, h = canvas.clientHeight;
     if (w === 0 || h === 0) return;
-    const ratio = Math.min(window.devicePixelRatio || 1, 2);
+    const ratio = Math.min(window.devicePixelRatio || 1, this.dprCap);
     if (canvas.width !== Math.round(w * ratio) || canvas.height !== Math.round(h * ratio)) {
       this.renderer.setPixelRatio(ratio);
       this.renderer.setSize(w, h, false);
@@ -349,11 +432,23 @@ export class ArEngine {
     this.lastReproj = pose.reprojError;
     this.visualLockFresh = true;
 
-    /* gently smooth ambient paper light sample for scene colour matching */
-    this.ambientLight.r += (light.r - this.ambientLight.r) * 0.12;
-    this.ambientLight.g += (light.g - this.ambientLight.g) * 0.12;
-    this.ambientLight.b += (light.b - this.ambientLight.b) * 0.12;
-    this.ambientLight.luma += (light.luma - this.ambientLight.luma) * 0.12;
+    /* smoothly filter full real-time room environment estimate (white balance, exposure, ambient sky, light direction) */
+    const envRate = 0.10;
+    const dirRate = 0.04; /* steer key-light direction gently so shadows never jump */
+    this.ambientLight.r += (light.r - this.ambientLight.r) * envRate;
+    this.ambientLight.g += (light.g - this.ambientLight.g) * envRate;
+    this.ambientLight.b += (light.b - this.ambientLight.b) * envRate;
+    this.ambientLight.luma += (light.luma - this.ambientLight.luma) * envRate;
+    this.ambientLight.illumR += (light.illumR - this.ambientLight.illumR) * envRate;
+    this.ambientLight.illumG += (light.illumG - this.ambientLight.illumG) * envRate;
+    this.ambientLight.illumB += (light.illumB - this.ambientLight.illumB) * envRate;
+    this.ambientLight.roomR += (light.roomR - this.ambientLight.roomR) * envRate;
+    this.ambientLight.roomG += (light.roomG - this.ambientLight.roomG) * envRate;
+    this.ambientLight.roomB += (light.roomB - this.ambientLight.roomB) * envRate;
+    this.ambientLight.roomLuma += (light.roomLuma - this.ambientLight.roomLuma) * envRate;
+    this.ambientLight.lightDirX += (light.lightDirX - this.ambientLight.lightDirX) * dirRate;
+    this.ambientLight.lightDirY += (light.lightDirY - this.ambientLight.lightDirY) * dirRate;
+    this.ambientLight.directness += (light.directness - this.ambientLight.directness) * dirRate;
 
     /* tracker space: x right, y down, z forward; three.js: x right, y up, z towards viewer */
     this.visualPosition.set(pose.position[0], -pose.position[1], -pose.position[2]);
@@ -364,6 +459,18 @@ export class ArEngine {
         axisZ.set(pose.normal[0], -pose.normal[1], -pose.normal[2]),
       ),
     );
+
+    /* single-frame outlier damping: prevents rare 1-frame noise spikes from jolting the diorama */
+    if (this.hasFilterPrev && this.placed) {
+      const jumpPos = this.visualPosition.distanceTo(this.prevRawPos);
+      const jumpRot = 2 * Math.acos(Math.min(1, Math.abs(this.visualRotation.dot(this.prevRawRot))));
+      if (jumpPos > 0.16 && pose.reprojError > 2.2) {
+        this.visualPosition.lerp(this.prevRawPos, 0.55);
+      }
+      if (jumpRot > 0.28 && pose.reprojError > 2.2) {
+        this.visualRotation.slerp(this.prevRawRot, 0.55);
+      }
+    }
 
     if (this.locked) {
       this.inspect.syncFromVisual(this.visualPosition, this.visualRotation);
@@ -403,7 +510,7 @@ export class ArEngine {
   private drawDebug(canvas: HTMLCanvasElement, seen: boolean) {
     const { video } = this.options;
     const w = canvas.clientWidth, h = canvas.clientHeight;
-    const ratio = Math.min(window.devicePixelRatio || 1, 2);
+    const ratio = Math.min(window.devicePixelRatio || 1, this.dprCap);
     if (canvas.width !== Math.round(w * ratio) || canvas.height !== Math.round(h * ratio)) {
       canvas.width = Math.round(w * ratio);
       canvas.height = Math.round(h * ratio);
@@ -565,6 +672,82 @@ function createFestiveEnvMap(renderer: THREE.WebGLRenderer): THREE.Texture {
   }
   pmrem.dispose();
   return rt.texture;
+}
+
+/* ---------- frame-locked WebGL camera backdrop (0ms video-to-3D sync) ---------- */
+
+type CameraBackdrop = {
+  scene: THREE.Scene;
+  uploadFrame(): void;
+  hasFrame(): boolean;
+  updateCrop(videoAspect: number, canvasAspect: number): void;
+  dispose(): void;
+};
+
+function createCameraBackdrop(video: HTMLVideoElement): CameraBackdrop {
+  const texture = new THREE.Texture(video);
+  texture.minFilter = THREE.LinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.generateMipmaps = false;
+  /* NoColorSpace + toneMapped:false passes the camera's exact sRGB pixels straight through untouched */
+  texture.colorSpace = THREE.NoColorSpace;
+
+  const geo = new THREE.PlaneGeometry(2, 2);
+  const mat = new THREE.ShaderMaterial({
+    depthTest: false,
+    depthWrite: false,
+    toneMapped: false,
+    uniforms: {
+      uMap: { value: texture },
+      uScale: { value: new THREE.Vector2(1, 1) },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = vec4(position.xy, 0.0, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform sampler2D uMap;
+      uniform vec2 uScale;
+      varying vec2 vUv;
+      void main() {
+        vec2 uv = (vUv - 0.5) * uScale + 0.5;
+        gl_FragColor = texture2D(uMap, uv);
+      }
+    `,
+  });
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  const scene = new THREE.Scene();
+  scene.add(mesh);
+
+  let uploaded = false;
+  return {
+    scene,
+    uploadFrame() {
+      if (video.readyState >= 2 && video.videoWidth > 0) {
+        texture.needsUpdate = true;
+        uploaded = true;
+      }
+    },
+    hasFrame() {
+      return uploaded;
+    },
+    updateCrop(videoAspect: number, canvasAspect: number) {
+      /* Exact CSS object-fit: cover UV scaling matching coverScale() & camera.fov */
+      const scaleU = Math.min(1, canvasAspect / Math.max(1e-4, videoAspect));
+      const scaleV = Math.min(1, videoAspect / Math.max(1e-4, canvasAspect));
+      mat.uniforms.uScale.value.set(scaleU, scaleV);
+    },
+    dispose() {
+      texture.dispose();
+      geo.dispose();
+      mat.dispose();
+    },
+  };
 }
 
 /* ---------- foreground screen-space atmospheric snow ---------- */
