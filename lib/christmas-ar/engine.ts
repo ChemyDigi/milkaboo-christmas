@@ -7,6 +7,7 @@ import {
   type CardLightSample,
   type TrackedFiducials,
 } from "./cardTracker";
+import { LockedInspectController } from "./lockedInspect";
 import { createChristmasScene, type ChristmasScene } from "./scene";
 
 export type TrackingState = "searching" | "tracking";
@@ -47,12 +48,15 @@ export class ArEngine {
   private readonly fgSnow: ForegroundSnow;
 
   private readonly detector = new CardDetector();
+  private readonly inspect = new LockedInspectController();
   private readonly searchCanvas = document.createElement("canvas");
   private readonly searchCtx: CanvasRenderingContext2D;
 
   /* pose filtering state (One-Euro filter) */
   private readonly targetPosition = new THREE.Vector3();
   private readonly targetRotation = new THREE.Quaternion();
+  private readonly visualPosition = new THREE.Vector3();
+  private readonly visualRotation = new THREE.Quaternion();
   private readonly prevRawPos = new THREE.Vector3();
   private readonly prevRawRot = new THREE.Quaternion();
   private readonly posVel = new THREE.Vector3();
@@ -68,6 +72,8 @@ export class ArEngine {
   private lastMode: "tracked" | "detected" | "imagined" | "none" = "none";
   private lastReproj = 0;
   private placed = false;
+  private locked = false;
+  private visualLockFresh = false;
   private presence = 0;
   private snowOpacity = 0;
   private state: TrackingState = "searching";
@@ -116,8 +122,41 @@ export class ArEngine {
     return engine;
   }
 
+  /**
+   * Locks or unlocks the 3D scene in place so the visitor can move closer to the postcard
+   * (enlarging the models) and point the camera freely around to inspect the diorama.
+   * Call inside a user click/tap handler so iOS grants gyroscope permission.
+   */
+  async setLocked(lock: boolean): Promise<boolean> {
+    if (lock) {
+      if (!this.placed) return false;
+      this.locked = true;
+      await this.inspect.start(this.anchor.position, this.anchor.quaternion);
+      return true;
+    }
+    this.locked = false;
+    this.inspect.stop();
+    this.hasFilterPrev = false;
+    return false;
+  }
+
+  isLocked(): boolean {
+    return this.locked;
+  }
+
+  /** Optional pinch-to-zoom multiplier while locked (1.0 = natural physical scale). */
+  setInspectZoom(zoom: number) {
+    if (!this.locked) return;
+    this.inspect.setUserZoom(zoom);
+  }
+
+  getInspectZoom(): number {
+    return this.inspect.getUserZoom();
+  }
+
   dispose() {
     this.disposed = true;
+    this.inspect.stop();
     cancelAnimationFrame(this.raf);
     this.content.dispose();
     this.fgSnow.dispose();
@@ -146,9 +185,17 @@ export class ArEngine {
     }
 
     const sinceSeen = now - this.lastSeen;
-    const seen = sinceSeen < AR.holdAfterLoss * 1000;
+    const visuallySeen = sinceSeen < AR.holdAfterLoss * 1000;
+    const seen = (this.locked && this.placed) || visuallySeen;
 
-    if (seen && this.placed) {
+    if (this.locked && this.placed && !this.visualLockFresh) {
+      /* While locked and pointed away from the QR/brackets, drive pose smoothly at 60fps from gyro + optical flow */
+      if (this.inspect.computeLockedPose(false, this.targetPosition, this.targetRotation)) {
+        const smooth = 1 - Math.exp(-dt * 18);
+        this.anchor.position.lerp(this.targetPosition, smooth);
+        this.anchor.quaternion.slerp(this.targetRotation, smooth);
+      }
+    } else if (seen && this.placed) {
       /* adaptive One-Euro smoothing: rock-solid when still, crisp & tight while moving */
       const posCutoff = AR.filter.posMinCutoff + AR.filter.posBeta * this.posVel.length();
       const rotCutoff = AR.filter.rotMinCutoff + AR.filter.rotBeta * this.rotSpeed;
@@ -273,17 +320,23 @@ export class ArEngine {
       this.searchCanvas.height = h;
     }
     this.searchCtx.drawImage(video, 0, 0, w, h);
+    const frameRgba = this.searchCtx.getImageData(0, 0, w, h).data;
     const recent = now - this.lastSeen < 850 ? this.lastCorners : null;
     const found = this.detector.detect(
-      this.searchCtx.getImageData(0, 0, w, h).data,
+      frameRgba,
       w,
       h,
       this.focal() * k,
       recent,
       AR.card.aspect,
+      this.locked,
     );
+    if (this.locked) {
+      this.inspect.updateFlowFrame(frameRgba, w, h, this.focal() * k, !found);
+    }
     if (!found) {
       this.lastMode = "none";
+      this.visualLockFresh = false;
       return;
     }
 
@@ -294,6 +347,7 @@ export class ArEngine {
     this.lastSeen = now;
     this.lastMode = found.mode;
     this.lastReproj = pose.reprojError;
+    this.visualLockFresh = true;
 
     /* gently smooth ambient paper light sample for scene colour matching */
     this.ambientLight.r += (light.r - this.ambientLight.r) * 0.12;
@@ -302,14 +356,22 @@ export class ArEngine {
     this.ambientLight.luma += (light.luma - this.ambientLight.luma) * 0.12;
 
     /* tracker space: x right, y down, z forward; three.js: x right, y up, z towards viewer */
-    this.targetPosition.set(pose.position[0], -pose.position[1], -pose.position[2]);
-    this.targetRotation.setFromRotationMatrix(
+    this.visualPosition.set(pose.position[0], -pose.position[1], -pose.position[2]);
+    this.visualRotation.setFromRotationMatrix(
       basis.makeBasis(
         axisX.set(pose.right[0], -pose.right[1], -pose.right[2]),
         axisY.set(pose.up[0], -pose.up[1], -pose.up[2]),
         axisZ.set(pose.normal[0], -pose.normal[1], -pose.normal[2]),
       ),
     );
+
+    if (this.locked) {
+      this.inspect.syncFromVisual(this.visualPosition, this.visualRotation);
+      this.inspect.computeLockedPose(true, this.targetPosition, this.targetRotation);
+    } else {
+      this.targetPosition.copy(this.visualPosition);
+      this.targetRotation.copy(this.visualRotation);
+    }
 
     /* update One-Euro derivative estimators */
     if (this.hasFilterPrev) {
@@ -426,12 +488,19 @@ export class ArEngine {
       }
     }
     const ver = fiducials?.verification;
+    const lockLabel = this.locked
+      ? this.visualLockFresh
+        ? `LOCKED (visual · ${this.inspect.getZoom().toFixed(2)}x)`
+        : `LOCKED (${this.inspect.hasGyroSignal() ? "gyro+flow" : "flow"} · ${this.inspect.getZoom().toFixed(2)}x)`
+      : seen
+        ? `TRACKING (${this.lastMode})`
+        : "searching";
     const lines = [
-      seen ? `TRACKING (${this.lastMode})` : "searching",
+      lockLabel,
       `camera ${video.videoWidth}×${video.videoHeight}`,
       `${Math.round(this.fps)} fps, tracker ${this.trackMs.toFixed(1)} ms`,
-      seen ? `err ${this.lastReproj.toFixed(2)}px${ver ? ` · B:${ver.lockedBrackets}/4 QR:${(ver.qrScore * 100).toFixed(0)}%` : ""}` : "",
-      seen && ver ? `border ${(ver.borderScore * 100).toFixed(0)}% · cap ${(ver.captionScore * 100).toFixed(0)}%` : "",
+      seen && this.visualLockFresh ? `err ${this.lastReproj.toFixed(2)}px${ver ? ` · B:${ver.lockedBrackets}/4 QR:${(ver.qrScore * 100).toFixed(0)}%` : ""}` : "",
+      seen && this.visualLockFresh && ver ? `border ${(ver.borderScore * 100).toFixed(0)}% · cap ${(ver.captionScore * 100).toFixed(0)}%` : "",
     ];
     ctx.font = "12px ui-monospace, monospace";
     ctx.textAlign = "right";

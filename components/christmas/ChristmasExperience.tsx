@@ -54,6 +54,7 @@ export default function ChristmasExperience() {
   const preview = useSyncExternalStore(subscribeNoop, isPreview, isPreviewOnServer);
   const [phase, setPhase] = useState<Phase>({ name: "intro" });
   const [tracking, setTracking] = useState<TrackingState>("searching");
+  const [locked, setLocked] = useState(false);
   const [debug, setDebug] = useState(false);
   /* how many times the card has been found since the camera opened: the greeting is for the first */
   const [finds, setFinds] = useState(0);
@@ -63,6 +64,7 @@ export default function ChristmasExperience() {
   const previewCanvas = useRef<HTMLCanvasElement>(null);
   const debugCanvas = useRef<HTMLCanvasElement>(null);
   const engine = useRef<ArEngine | null>(null);
+  const pinchStart = useRef<{ dist: number; zoom: number } | null>(null);
   /* bumps on every start and stop, so a start that finishes late can tell it has been overtaken */
   const run = useRef(0);
 
@@ -89,7 +91,40 @@ export default function ChristmasExperience() {
     run.current++;
     engine.current?.dispose();
     engine.current = null;
+    setLocked(false);
     closeCamera(video.current);
+  }, []);
+
+  const toggleLock = useCallback(async () => {
+    const eng = engine.current;
+    if (!eng) return;
+    const next = !eng.isLocked();
+    const result = await eng.setLocked(next);
+    setLocked(result);
+  }, []);
+
+  const onTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    const eng = engine.current;
+    if (!eng || !eng.isLocked() || e.touches.length !== 2) return;
+    const dx = e.touches[0].clientX - e.touches[1].clientX;
+    const dy = e.touches[0].clientY - e.touches[1].clientY;
+    pinchStart.current = { dist: Math.hypot(dx, dy), zoom: eng.getInspectZoom() };
+  }, []);
+
+  const onTouchMove = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    const eng = engine.current;
+    const start = pinchStart.current;
+    if (!eng || !eng.isLocked() || !start || e.touches.length !== 2) return;
+    const dx = e.touches[0].clientX - e.touches[1].clientX;
+    const dy = e.touches[0].clientY - e.touches[1].clientY;
+    const dist = Math.hypot(dx, dy);
+    if (start.dist > 10) {
+      eng.setInspectZoom(start.zoom * (dist / start.dist));
+    }
+  }, []);
+
+  const onTouchEnd = useCallback(() => {
+    pinchStart.current = null;
   }, []);
 
   const start = useCallback(async () => {
@@ -168,8 +203,18 @@ export default function ChristmasExperience() {
   }
 
   const live = phase.name === "live";
+  const showLockButton = live && (tracking === "tracking" || locked);
   return (
-    <div className="xmas" data-phase={phase.name} data-tracking={live ? tracking : undefined}>
+    <div
+      className="xmas"
+      data-phase={phase.name}
+      data-tracking={live ? tracking : undefined}
+      data-locked={locked ? "true" : undefined}
+      onTouchStart={onTouchStart}
+      onTouchMove={onTouchMove}
+      onTouchEnd={onTouchEnd}
+      onTouchCancel={onTouchEnd}
+    >
       <video ref={video} className="xmas__video" playsInline muted autoPlay aria-hidden="true" />
       <canvas ref={canvas} className="xmas__canvas" aria-hidden="true" />
       <canvas ref={debugCanvas} className="xmas__canvas" hidden={!debug} aria-hidden="true" />
@@ -182,14 +227,42 @@ export default function ChristmasExperience() {
             <span className="xmas__anchor xmas__anchor--br" />
             <span className="xmas__anchor xmas__anchor--bl" />
           </div>
-          {tracking === "searching" ? (
+          {tracking === "searching" && !locked ? (
             <p className="xmas__hint" role="status">Point at the QR &amp; 4 corner marks on {AR.markerName}</p>
+          ) : locked ? (
+            <p key="locked-hint" className="xmas__hint xmas__hint--greeting" role="status">
+              Scene locked · Move closer &amp; look around
+            </p>
           ) : (
             finds === 1 && (
               <p className="xmas__hint xmas__hint--greeting" role="status">
                 <span className="xmas__greeting font-jamoa">Merry Christmas from Milka Boo</span>
               </p>
             )
+          )}
+          {showLockButton && (
+            <button
+              type="button"
+              className="xmas__lock"
+              aria-pressed={locked}
+              aria-label={locked ? "Unlock scene" : "Lock scene to inspect up close"}
+              onClick={toggleLock}
+            >
+              <svg className="xmas__lock-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                {locked ? (
+                  <>
+                    <rect x="5" y="11" width="14" height="10" rx="2.5" />
+                    <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                  </>
+                ) : (
+                  <>
+                    <rect x="5" y="11" width="14" height="10" rx="2.5" />
+                    <path d="M8 11V7a4 4 0 0 1 7.6-1.6" />
+                  </>
+                )}
+              </svg>
+              <span>{locked ? "Locked" : "Lock"}</span>
+            </button>
           )}
         </div>
       )}
