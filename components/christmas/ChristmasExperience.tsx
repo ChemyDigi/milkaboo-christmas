@@ -183,7 +183,7 @@ export default function ChristmasExperience() {
             <span className="xmas__anchor xmas__anchor--bl" />
           </div>
           {tracking === "searching" ? (
-            <p className="xmas__hint" role="status">Align all 4 corners of {AR.markerName}</p>
+            <p className="xmas__hint" role="status">Point at the QR &amp; 4 corner marks on {AR.markerName}</p>
           ) : (
             finds === 1 && (
               <p className="xmas__hint xmas__hint--greeting" role="status">

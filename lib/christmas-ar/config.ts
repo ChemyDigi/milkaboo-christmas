@@ -1,3 +1,5 @@
+import { CARD_DESIGN } from "./cardDesign";
+
 /** Everything worth tuning for the Christmas card AR experience, in one place. */
 export const AR = {
   /** What the visitor is asked to point the camera at. */
@@ -5,11 +7,9 @@ export const AR = {
 
   card: {
     /**
-     * height / width of the bottom half of the folded card (768×512 = 2:3 landscape). The real
-     * surface's proportions are measured by the tracker and the layout stretches to fit, so any
-     * white card or sheet of paper works for testing.
+     * Exact height / width of the scene half (the flat QR + 4-bracket plane: 512 / 769 = 0.666).
      */
-    aspect: 0.67,
+    aspect: CARD_DESIGN.aspect,
   },
 
   /**
@@ -19,8 +19,8 @@ export const AR = {
    */
   cameraFov: 66,
 
-  /** Long side of the downscaled frame the card is searched in, in pixels. */
-  searchSize: 480,
+  /** Long side of the downscaled frame the card is searched in, in pixels (keeps QR finders & L-brackets crisp). */
+  searchSize: 640,
 
   /**
    * The 3D models, slimmed down for phones. Each file holds named pieces; lib/christmas-ar/scene.ts

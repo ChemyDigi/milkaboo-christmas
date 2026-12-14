@@ -1,6 +1,12 @@
 import * as THREE from "three";
 import { AR } from "./config";
-import { CardDetector, type CardAnchors, type CardCorners, type CardLightSample } from "./cardTracker";
+import {
+  CardDetector,
+  type CardAnchors,
+  type CardCorners,
+  type CardLightSample,
+  type TrackedFiducials,
+} from "./cardTracker";
 import { createChristmasScene, type ChristmasScene } from "./scene";
 
 export type TrackingState = "searching" | "tracking";
@@ -53,11 +59,11 @@ export class ArEngine {
   private rotSpeed = 0;
   private hasFilterPrev = false;
 
-  /** card height / width, settled across frames */
-  private aspect = 0.71;
-  private aspectSamples = 0;
+  /** card height / width, anchored to the printed card's exact aspect ratio */
+  private aspect: number = AR.card.aspect;
   private lastCorners: CardCorners | null = null;
   private lastAnchors: CardAnchors | null = null;
+  private lastFiducials: TrackedFiducials | null = null;
   private lastSeen = -Infinity;
   private lastMode: "tracked" | "detected" | "imagined" | "none" = "none";
   private lastReproj = 0;
@@ -268,14 +274,13 @@ export class ArEngine {
     }
     this.searchCtx.drawImage(video, 0, 0, w, h);
     const recent = now - this.lastSeen < 850 ? this.lastCorners : null;
-    const lockedAspect = this.aspectSamples >= 6 ? this.aspect : null;
     const found = this.detector.detect(
       this.searchCtx.getImageData(0, 0, w, h).data,
       w,
       h,
       this.focal() * k,
       recent,
-      lockedAspect,
+      AR.card.aspect,
     );
     if (!found) {
       this.lastMode = "none";
@@ -285,6 +290,7 @@ export class ArEngine {
     const { pose, light } = found;
     this.lastCorners = found.corners;
     this.lastAnchors = found.anchors;
+    this.lastFiducials = found.fiducials ?? null;
     this.lastSeen = now;
     this.lastMode = found.mode;
     this.lastReproj = pose.reprojError;
@@ -326,17 +332,8 @@ export class ArEngine {
     if (!this.placed) {
       this.anchor.position.copy(this.targetPosition);
       this.anchor.quaternion.copy(this.targetRotation);
-      this.aspect = pose.aspect;
-      this.aspectSamples = 1;
+      this.aspect = AR.card.aspect;
       this.placed = true;
-    } else {
-      /* adapt aspect quickly while settling, then slowly (only on clean, non-grazing views) */
-      const facing = Math.abs(pose.normal[2]);
-      if (facing > 0.42 || pose.reprojError > 2.5) {
-        const rate = this.aspectSamples < 12 ? 0.22 : 0.035;
-        this.aspect += (pose.aspect - this.aspect) * rate;
-        this.aspectSamples++;
-      }
     }
   }
 
@@ -354,15 +351,17 @@ export class ArEngine {
     ctx.clearRect(0, 0, w, h);
     const corners = this.lastCorners;
     const anchors = this.lastAnchors;
+    const fiducials = this.lastFiducials;
     if (corners && seen) {
       const s = this.coverScale(), { k } = this.searchSize();
+      const toScreen = (c: { x: number; y: number }) => ({
+        x: ((c.x + 0.5) / k - video.videoWidth / 2) * s + w / 2,
+        y: ((c.y + 0.5) / k - video.videoHeight / 2) * s + h / 2,
+      });
       const strokeColor =
         this.lastMode === "tracked" ? "#39ff88" : this.lastMode === "imagined" ? "#47e6ff" : "#ffe066";
       ctx.beginPath();
-      const screenPts = corners.map((c) => ({
-        x: ((c.x + 0.5) / k - video.videoWidth / 2) * s + w / 2,
-        y: ((c.y + 0.5) / k - video.videoHeight / 2) * s + h / 2,
-      }));
+      const screenPts = corners.map(toScreen);
       screenPts.forEach((p, i) => {
         if (i === 0) ctx.moveTo(p.x, p.y);
         else ctx.lineTo(p.x, p.y);
@@ -372,28 +371,67 @@ export class ArEngine {
       ctx.lineWidth = 2;
       ctx.stroke();
 
-      /* draw all 4 explicit corner anchor points (green = locked, cyan = imagined card space) */
+      /* highlight the fold crease edge (TL->TR) in amber so plane orientation is obvious */
+      ctx.beginPath();
+      ctx.moveTo(screenPts[0].x, screenPts[0].y);
+      ctx.lineTo(screenPts[1].x, screenPts[1].y);
+      ctx.strokeStyle = "#ffb84d";
+      ctx.lineWidth = 3;
+      ctx.stroke();
+
+      /* draw outer corner labels */
       screenPts.forEach((p, i) => {
         const a = anchors?.[i];
         const aColor = a?.status === "imagined" ? "#47e6ff" : "#39ff88";
         ctx.beginPath();
-        ctx.arc(p.x, p.y, 7, 0, Math.PI * 2);
+        ctx.arc(p.x, p.y, 5, 0, Math.PI * 2);
         ctx.strokeStyle = aColor;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.fillStyle = aColor;
+        ctx.fillText(`${["TL", "TR", "BR", "BL"][i]}${a?.status === "imagined" ? "*" : ""}`, p.x + 7, p.y - 5);
+      });
+
+      /* draw the 4 printed L-bracket fiducials + QR tracker box */
+      if (fiducials) {
+        fiducials.brackets.forEach((b, i) => {
+          const p = toScreen(b);
+          const color = b.status === "locked" ? "#ff57c8" : "#8888ff";
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, 6, 0, Math.PI * 2);
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+          ctx.fillStyle = color;
+          ctx.fillText(`B${i}`, p.x + 8, p.y + 4);
+        });
+
+        const qrPts = fiducials.qrCorners.map(toScreen);
+        ctx.beginPath();
+        qrPts.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+        ctx.closePath();
+        ctx.strokeStyle = "#00f0ff";
         ctx.lineWidth = 2;
         ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, 2.5, 0, Math.PI * 2);
-        ctx.fillStyle = aColor;
-        ctx.fill();
-        ctx.fillStyle = aColor;
-        ctx.fillText(`${["TL", "TR", "BR", "BL"][i]}${a?.status === "imagined" ? "*" : ""}`, p.x + 9, p.y - 6);
-      });
+
+        if (fiducials.qrFinders) {
+          for (const f of fiducials.qrFinders) {
+            const p = toScreen(f);
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
+            ctx.fillStyle = "#00f0ff";
+            ctx.fill();
+          }
+        }
+      }
     }
+    const ver = fiducials?.verification;
     const lines = [
       seen ? `TRACKING (${this.lastMode})` : "searching",
       `camera ${video.videoWidth}×${video.videoHeight}`,
       `${Math.round(this.fps)} fps, tracker ${this.trackMs.toFixed(1)} ms`,
-      seen ? `card ${(1 / this.aspect).toFixed(2)}:1, err ${this.lastReproj.toFixed(2)}px` : "",
+      seen ? `err ${this.lastReproj.toFixed(2)}px${ver ? ` · B:${ver.lockedBrackets}/4 QR:${(ver.qrScore * 100).toFixed(0)}%` : ""}` : "",
+      seen && ver ? `border ${(ver.borderScore * 100).toFixed(0)}% · cap ${(ver.captionScore * 100).toFixed(0)}%` : "",
     ];
     ctx.font = "12px ui-monospace, monospace";
     ctx.textAlign = "right";

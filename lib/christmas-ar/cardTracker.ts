@@ -1,27 +1,42 @@
 /**
- * Background-agnostic card tracker with 4 explicit corner anchor points.
+ * Design-aware card plane tracker for the folded Milka Boo Christmas card.
  *
- * Works on ANY background (black desk, white table, light wood, bright room, patterned cloth, or
- * held in hand) by combining:
- * 1. Multi-channel edge + line-segment quadrilateral detection (luminance + chroma Sobel -> NMS ->
- *    sign-invariant straight line growing -> collinear merging -> opposite-pair quad assembly ->
- *    uniform pale-paper interior verification).
- * 2. Fast bright-patch fallback for heavily blurred dark-background frames.
- * 3. 4-Corner Anchor Tracking (`TL, TR, BR, BL`):
- *    - 4 local corner patch templates (ZNCC) predict card motion across fast movement.
- *    - Bidirectional background-agnostic edge refiner locks onto ALL edge types: dark background
- *      (in > out), brighter background (out > in), colour-only background (wood/pastel), and
- *      white-on-white hairline contact-shadow creases (valley detector).
- *    - 3-of-4 Card Space Imagination: if 1 edge/corner is temporarily occluded or washed out,
- *      reconstructs the full 3D card space and the missing corner anchor(s) from the 3 locked edges
- *      + known card aspect + 6-DoF PnP.
+ * The card folds in half into an L-shape:
+ * - Upright half: ruled lines for writing a wish + circular red "Merry Christmas" postmark stamp.
+ * - Flat scene half (target plane): central QR code + caption text underneath + 4 thin dark
+ *   L-shaped corner brackets ("little 4 arrows") + 3-sided red-and-green candy-cane border
+ *   (Left, Right, Bottom; NO stripes along the Top fold crease).
+ *
+ * Tracking architecture:
+ * 1. Temporal Design-Anchor Tracking (frame-to-frame, ~1 ms):
+ *    - Tracks 5 interior ZNCC patch templates (4 corner L-brackets + QR center) immune to
+ *      background parallax.
+ *    - Sub-pixel refines all visible L-brackets via oriented perpendicular dark-ridge line
+ *      intersection + refines the QR code center/finders.
+ *    - Solves 6-DoF Levenberg-Marquardt PnP directly over all locked interior fiducials
+ *      (up to 4 L-brackets + 3 QR finders = 7 correspondences) using the exact physical card
+ *      aspect ratio, keeping the plane locked even when the top fold crease has zero contrast
+ *      or 1–2 corners clip off-screen.
+ * 2. Direct QR + 4-Bracket Acquisition (primary detector):
+ *    - Adaptive-threshold ISO 1:1:3:1:1 QR finder pattern scanner + quiet-zone dark-cluster
+ *      fallback finds the QR code on the scene half and resolves exact 0°/90°/180°/270°
+ *      orientation without ambiguity.
+ *    - Projects from the QR code out to the 4 L-brackets, locks onto them to sub-pixel accuracy,
+ *      verifies the full scene-plane design signature, and solves 6-DoF PnP.
+ * 3. Design-Verified Edge-Quad Fallback:
+ *    - Multi-channel Sobel + line-segment quad detector (updated for the red/green striped border)
+ *      tests both landscape orientations against the full scene-plane verifier (QR + 4 L-brackets +
+ *      caption-below-QR asymmetry + 3-sided candy-cane border + negative rejection of the red
+ *      postmark stamp and ruled writing lines).
  *
  * Pure pixel-buffer arithmetic: no DOM, no three.js.
  */
 
+import { CARD_DESIGN, uvToCardXY } from "./cardDesign";
+
 export type Point = { x: number; y: number };
 
-/** The card's corners in the frame, in reading order: top-left, top-right, bottom-right, bottom-left. */
+/** The scene half's outer corners in reading order: TL (fold left), TR (fold right), BR (reader right), BL (reader left). */
 export type CardCorners = [Point, Point, Point, Point];
 
 export type CornerAnchor = {
@@ -29,22 +44,43 @@ export type CornerAnchor = {
   y: number;
   /** 0..1 lock confidence for this anchor */
   confidence: number;
-  /** "locked" = directly intersected from tracked edges; "imagined" = reconstructed from card geometry */
+  /** "locked" = directly observed; "imagined" = reconstructed from card geometry */
   status: "locked" | "imagined";
 };
 
 export type CardAnchors = [CornerAnchor, CornerAnchor, CornerAnchor, CornerAnchor];
 
+export type DesignVerification = {
+  /** Combined 0..1 score that this plane is the true QR + 4-bracket scene half */
+  total: number;
+  qrScore: number;
+  bracketScore: number;
+  captionScore: number;
+  borderScore: number;
+  lockedBrackets: number;
+  stampPenalty: number;
+};
+
+export type TrackedFiducials = {
+  /** The 4 printed L-bracket corners in search-frame pixels */
+  brackets: CardAnchors;
+  /** Projected or directly detected QR outer corners [TL, TR, BR, BL] */
+  qrCorners: CardCorners;
+  /** Directly detected QR finder centers [TL, TR, BL], if locked this frame */
+  qrFinders: [Point, Point, Point] | null;
+  verification: DesignVerification;
+};
+
 export type CardPose = {
   /** card centre in camera space (x right, y down, z forward), in card widths */
   position: [number, number, number];
-  /** unit vectors along the card's top edge (to its right), up its side (to its top), and out of its face */
+  /** unit vectors along the card's top edge (to its right), up towards the fold crease, and out of its face */
   right: [number, number, number];
   up: [number, number, number];
   normal: [number, number, number];
   /** the card's height divided by its width, as measured from the raw homography in this frame */
   aspect: number;
-  /** RMS corner reprojection error in search-frame pixels */
+  /** RMS reprojection error in search-frame pixels */
   reprojError: number;
 };
 
@@ -62,33 +98,71 @@ export type DetectionResult = {
   mode: "tracked" | "detected" | "imagined";
   confidence: number;
   light: CardLightSample;
+  fiducials?: TrackedFiducials;
 };
 
 /* ---------- constants ---------- */
 
-const PAPER_FLOOR = 0.38;
-const PAPER_MATCH = 0.84;
-const NEIGHBOURHOOD = 4;
-const MIN_AREA_FRACTION = 0.018;
-const MAX_AREA_FRACTION = 0.88;
-const MIN_ASPECT = 0.48;
-const MAX_ASPECT = 0.94;
-const PATCH_RAD = 4; /* 9x9 corner anchor template */
+const DESIGN_ASPECT = CARD_DESIGN.aspect;
+const MIN_AREA_FRACTION = 0.015;
+const MAX_AREA_FRACTION = 1.45; /* allow zoomed-in card where outer corners extend slightly past frame */
+const MIN_ASPECT = 0.50;
+const MAX_ASPECT = 0.86;
+const PATCH_RAD = 5; /* 11x11 interior fiducial template (4 L-brackets + QR center) */
 const PATCH_SIZE = (PATCH_RAD * 2 + 1) * (PATCH_RAD * 2 + 1);
-const MAX_IMAGINED_STREAK = 18;
+const MAX_IMAGINED_STREAK = 14;
 
-const SEEDS: [number, number][] = [];
-for (let ring = 0; ring <= 4; ring++) {
-  for (let gy = -ring; gy <= ring; gy++) {
-    for (let gx = -ring; gx <= ring; gx++) {
-      if (Math.max(Math.abs(gx), Math.abs(gy)) === ring) {
-        const fx = 0.5 + gx * 0.095;
-        const fy = 0.5 + gy * 0.095;
-        if (fx >= 0.1 && fx <= 0.9 && fy >= 0.1 && fy <= 0.9) SEEDS.push([fx, fy]);
-      }
-    }
-  }
-}
+type Correspondence = {
+  u: number;
+  v: number;
+  x: number;
+  y: number;
+  weight: number;
+};
+
+type QrFinder = {
+  x: number;
+  y: number;
+  modX: number;
+  modY: number;
+  count: number;
+};
+
+type QrDetection = {
+  corners: CardCorners;
+  finders: [Point, Point, Point] | null;
+  confidence: number;
+};
+
+type BracketLock = {
+  x: number;
+  y: number;
+  confidence: number;
+  locked: boolean;
+};
+
+type PaperStats = {
+  r: number;
+  g: number;
+  b: number;
+  luma: number;
+  paleRatio: number;
+  spread: number;
+};
+
+type Line = { nx: number; ny: number; d: number };
+type WeightedPoint = { x: number; y: number; w: number };
+type Segment = {
+  line: Line;
+  mx: number;
+  my: number;
+  tMin: number;
+  tMax: number;
+  len: number;
+  support: number;
+  rms: number;
+  pts: WeightedPoint[];
+};
 
 export class CardDetector {
   private w = 0;
@@ -101,20 +175,17 @@ export class CardDetector {
   private smoothC1 = new Int16Array(0);
   private smoothC2 = new Int16Array(0);
   private pale = new Uint8Array(0);
+  private integral = new Int32Array(0);
+  private darkMask = new Uint8Array(0);
   private gradMag = new Float32Array(0);
   private gradX = new Float32Array(0);
   private gradY = new Float32Array(0);
   private nms = new Float32Array(0);
   private visited = new Uint8Array(0);
-
-  /* bright-patch fallback buffers */
-  private patch = new Uint8Array(0);
   private stack = new Int32Array(0);
-  private paper = new Uint8Array(0);
-  private rowMax = new Uint8Array(0);
 
-  /* 4 persistent corner anchor patch templates for fast motion prediction */
-  private anchorTemplates: (Float32Array | null)[] = [null, null, null, null];
+  /* 5 persistent interior fiducial templates: 4 L-brackets [0..3] + QR center [4] */
+  private fiducialTemplates: (Float32Array | null)[] = [null, null, null, null, null];
   private imaginedStreak = 0;
 
   private resize(w: number, h: number) {
@@ -129,20 +200,19 @@ export class CardDetector {
     this.smoothC1 = new Int16Array(n);
     this.smoothC2 = new Int16Array(n);
     this.pale = new Uint8Array(n);
+    this.integral = new Int32Array((w + 1) * (h + 1));
+    this.darkMask = new Uint8Array(n);
     this.gradMag = new Float32Array(n);
     this.gradX = new Float32Array(n);
     this.gradY = new Float32Array(n);
     this.nms = new Float32Array(n);
     this.visited = new Uint8Array(n);
-    this.patch = new Uint8Array(n);
     this.stack = new Int32Array(n);
-    this.paper = new Uint8Array(n);
-    this.rowMax = new Uint8Array(n);
-    this.anchorTemplates = [null, null, null, null];
+    this.fiducialTemplates = [null, null, null, null, null];
   }
 
   /**
-   * Finds or tracks the card in a downscaled RGBA frame on any background.
+   * Finds or tracks the Milka Boo card's scene plane (the QR + text + 4-bracket half).
    */
   detect(
     rgba: Uint8ClampedArray,
@@ -154,7 +224,7 @@ export class CardDetector {
   ): DetectionResult | null {
     this.resize(w, h);
     this.rgba = rgba;
-    const { gray, c1, c2, pale } = this;
+    const { gray, c1, c2, pale, integral } = this;
     const n = w * h;
     for (let i = 0, p = 0; i < n; i++, p += 4) {
       const r = rgba[p], g = rgba[p + 1], b = rgba[p + 2];
@@ -163,147 +233,1497 @@ export class CardDetector {
       c2[i] = b - g;
       const hi = r > g ? (r > b ? r : b) : g > b ? g : b;
       const lo = r < g ? (r < b ? r : b) : g < b ? g : b;
-      pale[i] = (hi - lo) * 100 < hi * 44 + 2000 ? 1 : 0;
+      pale[i] = (hi - lo) * 100 < hi * 46 + 2200 ? 1 : 0;
+    }
+
+    /* build summed-area table for O(1) adaptive thresholding & local paper contrast */
+    const stride = w + 1;
+    integral.fill(0, 0, stride);
+    for (let y = 0; y < h; y++) {
+      let rowSum = 0;
+      const gRow = y * w;
+      const iRow = (y + 1) * stride;
+      const prevRow = y * stride;
+      integral[iRow] = 0;
+      for (let x = 0; x < w; x++) {
+        rowSum += gray[gRow + x];
+        integral[iRow + x + 1] = integral[prevRow + x + 1] + rowSum;
+      }
     }
 
     const px = (w - 1) / 2;
     const py = (h - 1) / 2;
+    const targetAspect = lockedAspect ?? DESIGN_ASPECT;
 
-    /* Stage 1: fast 4-anchor tracking (corner patch prediction + bidirectional edge lock + 3-of-4 imagination) */
+    /* Stage 1: fast interior-fiducial temporal tracking (4 L-brackets + QR center) */
     if (previous) {
-      const tracked = this.trackWithAnchors(previous, focal, px, py, lockedAspect);
+      const tracked = this.trackWithDesignAnchors(previous, focal, px, py, targetAspect);
       if (tracked) return tracked;
     } else {
-      this.anchorTemplates = [null, null, null, null];
+      this.fiducialTemplates = [null, null, null, null, null];
       this.imaginedStreak = 0;
     }
 
-    /* Stage 2: background-agnostic edge + line-segment quad detection */
-    this.computeGradients();
-    const byEdges = this.detectByEdges(focal, px, py, previous, lockedAspect);
-
-    /* Stage 3: bright-patch fallback (great on dark backgrounds or very blurry frames) */
-    let best = byEdges;
-    if (!best || best.score < 0.65) {
-      const byPatch = this.detectByPaperPatch(focal, px, py, previous, lockedAspect);
-      if (byPatch && (!best || byPatch.score > best.score)) best = byPatch;
+    /* Stage 2: direct QR finder / oriented QR-cluster + 4 L-bracket acquisition (primary detector) */
+    this.buildAdaptiveDarkMask();
+    const byQr = this.detectByQrAndBrackets(focal, px, py, previous, targetAspect);
+    if (byQr && byQr.score >= 0.48) {
+      this.imaginedStreak = 0;
+      this.captureFiducialTemplates(byQr.result.corners, true);
+      return byQr.result;
     }
+
+    /* Stage 3: design-verified edge-quad detector (handles blurry/steep frames where QR finders miss) */
+    this.computeGradients();
+    const byEdges = this.detectByDesignVerifiedEdges(focal, px, py, previous, targetAspect);
+
+    let best = byQr;
+    if (byEdges && (!best || byEdges.score > best.score)) best = byEdges;
 
     if (best) {
       this.imaginedStreak = 0;
-      this.captureAnchorTemplates(best.result.corners, true);
+      this.captureFiducialTemplates(best.result.corners, true);
       return best.result;
     }
     return null;
   }
 
-  /* ---------- Stage 1: 4-corner anchor tracking + 3-of-4 space imagination ---------- */
+  /* ==========================================================================
+   * Stage 1: Fast Temporal Design-Anchor Tracking (4 L-Brackets + QR)
+   * ========================================================================== */
 
-  private trackWithAnchors(
+  private trackWithDesignAnchors(
     prev: CardCorners,
     focal: number,
     px: number,
     py: number,
-    lockedAspect: number | null,
+    aspect: number,
   ): DetectionResult | null {
-    const { w, h } = this;
+    const Hprev = uvToScreenHomography(prev);
+    if (!Hprev) return null;
 
-    /* Step 1a: track each of the 4 corner anchor templates via fast ZNCC to handle quick camera motion */
+    /* Step 1a: ZNCC motion prediction on the 5 interior fiducials (4 L-brackets + QR center) */
+    const predTargets: { u: number; v: number; prevPt: Point }[] = [
+      ...CARD_DESIGN.brackets.map((b) => ({ u: b.u, v: b.v, prevPt: applyHomography(Hprev, b.u, b.v) })),
+      { u: CARD_DESIGN.qr.centerU, v: CARD_DESIGN.qr.centerV, prevPt: applyHomography(Hprev, CARD_DESIGN.qr.centerU, CARD_DESIGN.qr.centerV) },
+    ];
+
     const shiftsX: number[] = [];
     const shiftsY: number[] = [];
-    for (let i = 0; i < 4; i++) {
-      const tmpl = this.anchorTemplates[i];
+    const cardDiag = Math.hypot(prev[2].x - prev[0].x, prev[2].y - prev[0].y);
+    const searchRad = Math.max(10, Math.min(22, Math.round(cardDiag * 0.055)));
+
+    for (let i = 0; i < 5; i++) {
+      const tmpl = this.fiducialTemplates[i];
       if (!tmpl) continue;
-      const hit = this.matchCornerTemplate(prev[i], tmpl, 12);
-      if (hit && hit.score > 0.66) {
-        shiftsX.push(hit.pt.x - prev[i].x);
-        shiftsY.push(hit.pt.y - prev[i].y);
+      const hit = this.matchTemplate(predTargets[i].prevPt, tmpl, searchRad);
+      if (hit && hit.score > 0.62) {
+        shiftsX.push(hit.pt.x - predTargets[i].prevPt.x);
+        shiftsY.push(hit.pt.y - predTargets[i].prevPt.y);
       }
     }
 
-    let pred: CardCorners = prev;
+    let predCorners: CardCorners = prev;
     if (shiftsX.length >= 2) {
       shiftsX.sort((a, b) => a - b);
       shiftsY.sort((a, b) => a - b);
       const mdx = shiftsX[shiftsX.length >> 1];
       const mdy = shiftsY[shiftsY.length >> 1];
-      pred = prev.map((c) => ({ x: c.x + mdx, y: c.y + mdy })) as CardCorners;
+      predCorners = prev.map((c) => ({ x: c.x + mdx, y: c.y + mdy })) as CardCorners;
     }
 
-    const paperRef = this.samplePaperInterior(pred);
-    if (!paperRef || paperRef.luma < 48 || paperRef.paleRatio < 0.44) return null;
+    const Hpred = uvToScreenHomography(predCorners);
+    if (!Hpred) return null;
 
-    /* Step 1b: bidirectional background-agnostic edge refinement (allows 3-of-4 imagination if 1 edge fades) */
-    const allowImagine = lockedAspect !== null && this.imaginedStreak < MAX_IMAGINED_STREAK;
-    const refined = this.refineEdgesAgnostic(pred, paperRef, true, allowImagine);
-    if (!refined) return null;
+    const paperRef = this.samplePaperInterior(predCorners);
+    if (!paperRef || paperRef.luma < 45 || paperRef.paleRatio < 0.45) return null;
 
-    let corners = refined.corners;
-    const anchors = refined.anchors;
-    const isImagined = refined.missingSide !== -1;
+    /* Step 1b: sub-pixel refine all visible L-brackets */
+    const bracketRadius = Math.max(8, Math.min(20, Math.round(cardDiag * 0.048)));
+    const brackets = this.refineAllBrackets(Hpred, bracketRadius, paperRef.luma);
+    const lockedBrackets = brackets.filter((b) => b.locked);
 
-    /* geometric sanity */
-    if (!isConvex(corners)) return null;
-    const area = polygonArea(corners);
-    const frame = w * h;
-    if (area < frame * MIN_AREA_FRACTION || area > frame * MAX_AREA_FRACTION) return null;
-    for (const c of corners) {
-      if (c.x < -w * 0.38 || c.y < -h * 0.38 || c.x > w * 1.38 || c.y > h * 1.38) return null;
-    }
+    /* Step 1c: refine QR code locally (gives interior correspondences + plane-lock watchdog) */
+    const qrLocal = this.refineQrLocally(Hpred, paperRef.luma);
 
-    /* continuity check against predicted position */
-    const diag = Math.hypot(pred[2].x - pred[0].x, pred[2].y - pred[0].y);
-    const allowed = Math.min(Math.max(w, h) * 0.18, Math.max(20, diag * 0.28));
+    /* Step 1d: assemble multi-fiducial 2D<->3D correspondences */
+    const corrs: Correspondence[] = [];
     for (let i = 0; i < 4; i++) {
-      if (Math.hypot(corners[i].x - pred[i].x, corners[i].y - pred[i].y) > allowed) return null;
+      if (brackets[i].locked) {
+        const spec = CARD_DESIGN.brackets[i];
+        corrs.push({ u: spec.u, v: spec.v, x: brackets[i].x, y: brackets[i].y, weight: 1.0 });
+      }
     }
+    if (qrLocal) {
+      const { u0, u1, v0, v1 } = CARD_DESIGN.qr;
+      const qUv: [number, number][] = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+      const qWeight = lockedBrackets.length >= 4 ? 0.28 : lockedBrackets.length === 3 ? 0.55 : 0.85;
+      for (let i = 0; i < 4; i++) {
+        corrs.push({ u: qUv[i][0], v: qUv[i][1], x: qrLocal.corners[i].x, y: qrLocal.corners[i].y, weight: qWeight });
+      }
+    }
+
+    let corners: CardCorners | null = null;
+    let pose: CardPose | null = null;
+    let mode: "tracked" | "imagined" = "tracked";
+
+    if (lockedBrackets.length >= 4) {
+      /* All 4 wide-baseline L-brackets locked: solve exact homography + 6-DoF multi-point PnP */
+      const Hbr = fitHomographyFromCorrespondences(corrs);
+      if (Hbr) {
+        const initCorners = projectOuterCornersFromH(Hbr);
+        if (initCorners && isConvex(initCorners)) {
+          pose = solveCardPoseMultiPoint(corrs, initCorners, focal, px, py, aspect);
+          if (pose && pose.reprojError <= 6.5) {
+            corners = projectCardCorners(pose, aspect, focal, px, py);
+          }
+        }
+      }
+    } else if (lockedBrackets.length >= 2 && corrs.length >= 4 && qrLocal) {
+      /* 2–3 L-brackets + QR corners = 6–7 non-collinear correspondences -> exact 6-DoF PnP! */
+      const initPose = solveCardPose(predCorners, focal, px, py, aspect);
+      if (initPose) {
+        pose = solveCardPoseMultiPoint(corrs, predCorners, focal, px, py, aspect, initPose);
+        if (pose && pose.reprojError <= 6.5) {
+          corners = projectCardCorners(pose, aspect, focal, px, py);
+          mode = lockedBrackets.length === 3 ? "tracked" : "imagined";
+        }
+      }
+    } else if (this.imaginedStreak < MAX_IMAGINED_STREAK) {
+      /* Fallback: border-aware outer edge refinement with 3-of-4 imagination for the fold crease */
+      const edgeRef = this.refineCardOuterEdges(predCorners, paperRef, true);
+      if (edgeRef) {
+        const p = solveCardPose(edgeRef.corners, focal, px, py, aspect);
+        if (p && p.reprojError <= 7.5) {
+          pose = p;
+          corners = edgeRef.missingSide !== -1 ? projectCardCorners(p, aspect, focal, px, py) : edgeRef.corners;
+          mode = "imagined";
+        }
+      }
+    }
+
+    if (!corners || !pose || !isConvex(corners)) return null;
+
+    /* geometric sanity & continuity check */
+    const frame = this.w * this.h;
+    const area = polygonArea(corners);
+    if (area < frame * MIN_AREA_FRACTION || area > frame * MAX_AREA_FRACTION) return null;
+    if (pose.aspect < MIN_ASPECT * 0.85 || pose.aspect > MAX_ASPECT * 1.15) return null;
+
+    const allowedJump = Math.min(Math.max(this.w, this.h) * 0.16, Math.max(18, cardDiag * 0.25));
+    for (let i = 0; i < 4; i++) {
+      if (Math.hypot(corners[i].x - predCorners[i].x, corners[i].y - predCorners[i].y) > allowedJump) return null;
+    }
+
+    /* continuous plane-lock watchdog: ensure we are still on the QR + 4-bracket scene plane */
+    const verification = this.verifyScenePlane(corners, brackets, qrLocal);
+    if (verification.stampPenalty > 0.45) return null;
+    if (verification.qrScore < 0.28 && verification.lockedBrackets < 3) return null;
+    if (verification.total < 0.34) return null;
 
     const postPaper = this.samplePaperInterior(corners);
-    if (!postPaper || postPaper.luma < 46 || postPaper.paleRatio < 0.46 || postPaper.spread > 48) return null;
+    if (!postPaper || postPaper.luma < 44 || postPaper.paleRatio < 0.44) return null;
 
-    const pose = solveCardPose(corners, focal, px, py, lockedAspect);
-    if (!pose) return null;
-    if (pose.aspect < MIN_ASPECT * 0.88 || pose.aspect > MAX_ASPECT * 1.1) return null;
-    if (pose.reprojError > 8.5) return null;
-
-    /* if 1 side was imagined, reproject the 3D card space so the imagined anchors sit geometrically exact */
-    if (isImagined && lockedAspect !== null) {
-      const projected = projectCardCorners(pose, lockedAspect, focal, px, py);
-      if (!projected) return null;
-      const m = refined.missingSide;
-      const cA = m, cB = (m + 1) % 4;
-      corners = [
-        cA === 0 || cB === 0 ? projected[0] : corners[0],
-        cA === 1 || cB === 1 ? projected[1] : corners[1],
-        cA === 2 || cB === 2 ? projected[2] : corners[2],
-        cA === 3 || cB === 3 ? projected[3] : corners[3],
-      ];
-      anchors[cA] = { x: corners[cA].x, y: corners[cA].y, confidence: 0.55, status: "imagined" };
-      anchors[cB] = { x: corners[cB].x, y: corners[cB].y, confidence: 0.55, status: "imagined" };
+    if (mode === "imagined") {
       this.imaginedStreak++;
     } else {
       this.imaginedStreak = 0;
-      this.captureAnchorTemplates(corners, false);
+      if (lockedBrackets.length >= 3 && pose.reprojError < 3.2) {
+        this.captureFiducialTemplates(corners, false);
+      }
     }
+
+    const Hfinal = uvToScreenHomography(corners);
+    const finalBrackets: CardAnchors = CARD_DESIGN.brackets.map((spec, i) => {
+      const b = brackets[i];
+      if (b.locked) return { x: b.x, y: b.y, confidence: b.confidence, status: "locked" as const };
+      const proj = Hfinal ? applyHomography(Hfinal, spec.u, spec.v) : { x: b.x, y: b.y };
+      return { x: proj.x, y: proj.y, confidence: 0.4, status: "imagined" as const };
+    }) as CardAnchors;
+
+    const outerAnchors: CardAnchors = corners.map((c, i) => ({
+      x: c.x,
+      y: c.y,
+      confidence: finalBrackets[i].confidence,
+      status: finalBrackets[i].status,
+    })) as CardAnchors;
+
+    const qrProj = qrLocal?.corners ?? (Hfinal ? projectQrFromH(Hfinal) : corners);
 
     return {
       corners,
-      anchors,
+      anchors: outerAnchors,
       pose,
-      mode: isImagined ? "imagined" : "tracked",
-      confidence: Math.min(1, refined.edgeScore),
+      mode,
+      confidence: Math.min(1, verification.total),
       light: { r: postPaper.r / 255, g: postPaper.g / 255, b: postPaper.b / 255, luma: postPaper.luma / 255 },
+      fiducials: {
+        brackets: finalBrackets,
+        qrCorners: qrProj,
+        qrFinders: qrLocal?.finders ?? null,
+        verification,
+      },
     };
   }
 
-  /* ---------- Stage 2: multi-channel Sobel + NMS + line-segment quad detector (any background!) ---------- */
+  /* ==========================================================================
+   * Stage 2: Direct QR Code + 4 L-Bracket Acquisition (Primary Detector)
+   * ========================================================================== */
+
+  private buildAdaptiveDarkMask() {
+    const { w, h, gray, darkMask } = this;
+    const rad = Math.max(8, Math.min(18, Math.round(Math.min(w, h) * 0.036)));
+    for (let y = 0; y < h; y++) {
+      const y0 = Math.max(0, y - rad);
+      const y1 = Math.min(h - 1, y + rad);
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const x0 = Math.max(0, x - rad);
+        const x1 = Math.min(w - 1, x + rad);
+        const mean = this.boxMean(x0, y0, x1, y1);
+        const g = gray[row + x];
+        const thresh = mean - Math.max(12, mean * 0.14);
+        darkMask[row + x] = g < thresh && g < 195 ? 1 : 0;
+      }
+    }
+  }
+
+  private detectByQrAndBrackets(
+    focal: number,
+    px: number,
+    py: number,
+    previous: CardCorners | null,
+    aspect: number,
+  ): { result: DetectionResult; score: number } | null {
+    const qrCands: QrDetection[] = [];
+
+    /* 2A: ISO 1:1:3:1:1 QR finder pattern triplets */
+    const finders = this.scanQrFinderPatterns();
+    if (finders.length >= 3) {
+      const triplets = this.assembleQrTriplets(finders);
+      for (const t of triplets) qrCands.push(t);
+    }
+
+    /* 2B: Fast morphological-closing oriented QR-cluster detector (handles tilted/far/soft QR codes) */
+    const blobCands = this.scanQrClusters();
+    for (const b of blobCands) qrCands.push(b);
+
+    if (qrCands.length === 0) return null;
+
+    let best: { result: DetectionResult; score: number } | null = null;
+    for (const qr of qrCands.slice(0, 10)) {
+      const built = this.expandQrToCardPlane(qr, focal, px, py, previous, aspect);
+      if (built && (!best || built.score > best.score)) {
+        best = built;
+        if (best.score >= 0.72) break;
+      }
+    }
+    return best;
+  }
+
+  /** Scans the adaptive dark mask for QR finder patterns (1:1:3:1:1 dark-light-dark-light-dark runs). */
+  private scanQrFinderPatterns(): QrFinder[] {
+    const { w, h, darkMask } = this;
+    const raw: { x: number; y: number; modX: number; modY: number }[] = [];
+
+    for (let y = 3; y < h - 3; y++) {
+      const row = y * w;
+      let state = 0; /* 0:B, 1:W, 2:B3, 3:W, 4:B */
+      const counts = [0, 0, 0, 0, 0];
+
+      for (let x = 0; x < w; x++) {
+        const isDark = darkMask[row + x] === 1;
+        if (isDark) {
+          if ((state & 1) === 1) state++;
+          if (state > 4) {
+            counts[0] = counts[2];
+            counts[1] = counts[3];
+            counts[2] = counts[4];
+            counts[3] = 0;
+            counts[4] = 1;
+            state = 4;
+          } else {
+            counts[state]++;
+          }
+        } else {
+          if ((state & 1) === 0) {
+            if (state === 4) {
+              if (checkFinderRatio(counts)) {
+                const totalX = counts[0] + counts[1] + counts[2] + counts[3] + counts[4];
+                const cx = x - counts[4] - counts[3] - counts[2] * 0.5;
+                const vCheck = this.crossCheckFinderVertical(Math.round(cx), y, counts[2], totalX);
+                if (vCheck) {
+                  const hCheck = this.crossCheckFinderHorizontal(Math.round(cx), Math.round(vCheck.cy), counts[2], totalX);
+                  if (hCheck) {
+                    /* verify achromatic dark ink at finder center (rejects red/green border or red stamp) */
+                    const ci = Math.round(vCheck.cy) * w + Math.round(hCheck.cx);
+                    if (Math.abs(this.c1[ci]) < 46 && Math.abs(this.c2[ci]) < 48) {
+                      raw.push({ x: hCheck.cx, y: vCheck.cy, modX: hCheck.total / 7, modY: vCheck.total / 7 });
+                    }
+                  }
+                }
+              }
+              counts[0] = counts[2];
+              counts[1] = counts[3];
+              counts[2] = counts[4];
+              counts[3] = 1;
+              counts[4] = 0;
+              state = 3;
+            } else {
+              state++;
+              counts[state] = 1;
+            }
+          } else {
+            counts[state]++;
+          }
+        }
+      }
+    }
+
+    if (raw.length === 0) return [];
+
+    /* cluster hits into distinct finder centers */
+    const clusters: QrFinder[] = [];
+    for (const hit of raw) {
+      let merged = false;
+      for (const c of clusters) {
+        const tol = Math.max(3.5, Math.max(c.modX, c.modY, hit.modX, hit.modY) * 2.8);
+        if (Math.hypot(hit.x - c.x, hit.y - c.y) <= tol) {
+          const n = c.count + 1;
+          c.x = (c.x * c.count + hit.x) / n;
+          c.y = (c.y * c.count + hit.y) / n;
+          c.modX = (c.modX * c.count + hit.modX) / n;
+          c.modY = (c.modY * c.count + hit.modY) / n;
+          c.count = n;
+          merged = true;
+          break;
+        }
+      }
+      if (!merged) {
+        clusters.push({ x: hit.x, y: hit.y, modX: hit.modX, modY: hit.modY, count: 1 });
+      }
+    }
+
+    /* sort strongest & most repeatedly hit finder centers first */
+    clusters.sort((a, b) => b.count - a.count);
+    return clusters.slice(0, 18);
+  }
+
+  private crossCheckFinderVertical(cx: number, startY: number, maxCenter: number, origTotal: number): { cy: number; total: number } | null {
+    const { w, h, darkMask } = this;
+    if (cx < 1 || cx >= w - 1) return null;
+    const maxCount = Math.max(6, Math.ceil(maxCenter * 2.4));
+    const c = [0, 0, 0, 0, 0];
+
+    let y = startY;
+    while (y >= 0 && darkMask[y * w + cx] === 1 && c[2] <= maxCount) { c[2]++; y--; }
+    if (y < 0 || c[2] > maxCount) return null;
+    while (y >= 0 && darkMask[y * w + cx] === 0 && c[1] <= maxCount) { c[1]++; y--; }
+    if (y < 0 || c[1] === 0 || c[1] > maxCount) return null;
+    while (y >= 0 && darkMask[y * w + cx] === 1 && c[0] <= maxCount) { c[0]++; y--; }
+    if (c[0] === 0 || c[0] > maxCount) return null;
+
+    y = startY + 1;
+    while (y < h && darkMask[y * w + cx] === 1 && c[2] <= maxCount) { c[2]++; y++; }
+    if (y >= h || c[2] > maxCount) return null;
+    while (y < h && darkMask[y * w + cx] === 0 && c[3] <= maxCount) { c[3]++; y++; }
+    if (y >= h || c[3] === 0 || c[3] > maxCount) return null;
+    while (y < h && darkMask[y * w + cx] === 1 && c[4] <= maxCount) { c[4]++; y++; }
+    if (c[4] === 0 || c[4] > maxCount) return null;
+
+    const total = c[0] + c[1] + c[2] + c[3] + c[4];
+    /* allow up to 2.5x vertical foreshortening under steep card tilt */
+    if (total > origTotal * 2.5 || origTotal > total * 2.5) return null;
+    if (!checkFinderRatio(c)) return null;
+    const cy = y - c[4] - c[3] - c[2] * 0.5;
+    return { cy, total };
+  }
+
+  private crossCheckFinderHorizontal(startX: number, cy: number, maxCenter: number, origTotal: number): { cx: number; total: number } | null {
+    const { w, h, darkMask } = this;
+    if (cy < 1 || cy >= h - 1) return null;
+    const row = cy * w;
+    const maxCount = Math.max(6, Math.ceil(maxCenter * 2.4));
+    const c = [0, 0, 0, 0, 0];
+
+    let x = startX;
+    while (x >= 0 && darkMask[row + x] === 1 && c[2] <= maxCount) { c[2]++; x--; }
+    if (x < 0 || c[2] > maxCount) return null;
+    while (x >= 0 && darkMask[row + x] === 0 && c[1] <= maxCount) { c[1]++; x--; }
+    if (x < 0 || c[1] === 0 || c[1] > maxCount) return null;
+    while (x >= 0 && darkMask[row + x] === 1 && c[0] <= maxCount) { c[0]++; x--; }
+    if (c[0] === 0 || c[0] > maxCount) return null;
+
+    x = startX + 1;
+    while (x < w && darkMask[row + x] === 1 && c[2] <= maxCount) { c[2]++; x++; }
+    if (x >= w || c[2] > maxCount) return null;
+    while (x < w && darkMask[row + x] === 0 && c[3] <= maxCount) { c[3]++; x++; }
+    if (x >= w || c[3] === 0 || c[3] > maxCount) return null;
+    while (x < w && darkMask[row + x] === 1 && c[4] <= maxCount) { c[4]++; x++; }
+    if (c[4] === 0 || c[4] > maxCount) return null;
+
+    const total = c[0] + c[1] + c[2] + c[3] + c[4];
+    if (total > origTotal * 2.0 || origTotal > total * 2.0) return null;
+    if (!checkFinderRatio(c)) return null;
+    const cx = x - c[4] - c[3] - c[2] * 0.5;
+    return { cx, total };
+  }
+
+  /** Assembles valid 3-finder QR triplets [F_TL, F_TR, F_BL] and refines outer QR corners. */
+  private assembleQrTriplets(finders: QrFinder[]): QrDetection[] {
+    const out: QrDetection[] = [];
+    const n = Math.min(finders.length, 14);
+
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        for (let k = j + 1; k < n; k++) {
+          const pts = [finders[i], finders[j], finders[k]];
+          const mods = pts.map((p) => (p.modX + p.modY) * 0.5);
+          const minMod = Math.min(...mods);
+          const maxMod = Math.max(...mods);
+          if (maxMod > minMod * 2.2) continue;
+
+          /* vertex opposite longest edge is F_TL */
+          const d01 = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+          const d12 = Math.hypot(pts[2].x - pts[1].x, pts[2].y - pts[1].y);
+          const d20 = Math.hypot(pts[0].x - pts[2].x, pts[0].y - pts[2].y);
+
+          let fTL: QrFinder, fA: QrFinder, fB: QrFinder;
+          if (d12 >= d01 && d12 >= d20) { fTL = pts[0]; fA = pts[1]; fB = pts[2]; }
+          else if (d20 >= d01 && d20 >= d12) { fTL = pts[1]; fA = pts[2]; fB = pts[0]; }
+          else { fTL = pts[2]; fA = pts[0]; fB = pts[1]; }
+
+          let ux = fA.x - fTL.x, uy = fA.y - fTL.y;
+          let vx = fB.x - fTL.x, vy = fB.y - fTL.y;
+          /* ensure clockwise order (screen Y down): u = TL->TR, v = TL->BL => u x v > 0 */
+          if (ux * vy - uy * vx < 0) {
+            const tmp = fA; fA = fB; fB = tmp;
+            const tx = ux; ux = vx; vx = tx;
+            const ty = uy; uy = vy; vy = ty;
+          }
+          const fTR = fA;
+          const fBL = fB;
+
+          const uLen = Math.hypot(ux, uy);
+          const vLen = Math.hypot(vx, vy);
+          if (uLen < 10 || vLen < 10) continue;
+          if (uLen > vLen * 2.5 || vLen > uLen * 2.5) continue;
+
+          const cosA = (ux * vx + uy * vy) / (uLen * vLen);
+          if (Math.abs(cosA) > 0.72) continue; /* perspective angle within ~44°..136° */
+
+          /* directional module size along u and v (handles strong foreshortening accurately!) */
+          const dirMod = (dx: number, dy: number, len: number, f1: QrFinder, f2: QrFinder) => {
+            const ax = Math.abs(dx) / len, ay = Math.abs(dy) / len;
+            const m1 = Math.hypot(ax * f1.modX, ay * f1.modY);
+            const m2 = Math.hypot(ax * f2.modX, ay * f2.modY);
+            return (m1 + m2) * 0.5;
+          };
+          const modU = dirMod(ux, uy, uLen, fTL, fTR);
+          const modV = dirMod(vx, vy, vLen, fTL, fBL);
+          const spanU = uLen / Math.max(0.5, modU);
+          const spanV = vLen / Math.max(0.5, modV);
+          /* ISO QR finder center spacing = N - 7 modules (Version 1: 14, Version 3: 22, Version 7: 38) */
+          if (spanU < 11 || spanU > 44 || spanV < 11 || spanV > 44) continue;
+          if (spanU > spanV * 1.45 || spanV > spanU * 1.45) continue;
+
+          /* extrapolate exact outer QR corners (3.5 modules outward from finder centers along u and v) */
+          const avgSpan = (spanU + spanV) * 0.5;
+          const outFrac = Math.max(0.10, Math.min(0.25, 3.5 / avgSpan));
+          const qTL: Point = { x: fTL.x - ux * outFrac - vx * outFrac, y: fTL.y - uy * outFrac - vy * outFrac };
+          const qTR: Point = { x: fTR.x + ux * outFrac - vx * outFrac, y: fTR.y + uy * outFrac - vy * outFrac };
+          const qBL: Point = { x: fBL.x - ux * outFrac + vx * outFrac, y: fBL.y - uy * outFrac + vy * outFrac };
+          const qBR: Point = { x: qTR.x + qBL.x - qTL.x, y: qTR.y + qBL.y - qTL.y };
+
+          /* verify the QR interior is high-contrast dark & surrounded by a bright quiet zone */
+          const rawQuad: CardCorners = [qTL, qTR, qBR, qBL];
+          const refined = this.refineQrBoundary(rawQuad);
+          const qrQuad = refined ?? rawQuad;
+          const qrScore = this.scoreQrBox(qrQuad);
+          if (qrScore < 0.48) continue;
+
+          const countWeight = Math.min(1, (fTL.count + fTR.count + fBL.count) / 18);
+          out.push({
+            corners: qrQuad,
+            finders: [
+              { x: fTL.x, y: fTL.y },
+              { x: fTR.x, y: fTR.y },
+              { x: fBL.x, y: fBL.y },
+            ],
+            confidence: qrScore * 0.7 + countWeight * 0.3,
+          });
+        }
+      }
+    }
+
+    out.sort((a, b) => b.confidence - a.confidence);
+    return out;
+  }
+
+  /**
+   * Oriented QR-cluster detector using O(1) 5x5 achromatic dark-density thresholding:
+   * - Inside a QR code (even downsampled to 22x16 px at steep 35° tilt), every 5x5 window has
+   *   36%–75% achromatic dark pixels.
+   * - In the blank gap between QR and caption text (3–6 px), density drops to <15%.
+   * - Thin caption letters, L-bracket arms, and ruled writing lines have <=28% density.
+   * - Red/green candy-cane stripes and the red postmark stamp are excluded by the neutral-ink check.
+   * Thus the QR code pops out cleanly as a single isolated quadrilateral at any rotation or tilt!
+   */
+  private scanQrClusters(): QrDetection[] {
+    const { w, h, darkMask, c1, c2, pale } = this;
+
+    /* build summed-area table of achromatic dark pixels (excludes red/green border & red stamp) */
+    const stride = w + 1;
+    const sat = new Int32Array((w + 1) * (h + 1));
+    for (let y = 0; y < h; y++) {
+      let rowSum = 0;
+      const gRow = y * w;
+      const iRow = (y + 1) * stride;
+      const prevRow = y * stride;
+      for (let x = 0; x < w; x++) {
+        const idx = gRow + x;
+        const hit = darkMask[idx] === 1 && !isRedOrGreenInk(c1[idx], c2[idx]) ? 1 : 0;
+        rowSum += hit;
+        sat[iRow + x + 1] = sat[prevRow + x + 1] + rowSum;
+      }
+    }
+
+    /* threshold 5x5 local dark density >= 9/25 (36%) on a 2x subsampled grid for fast connected components */
+    const gw = w >> 1;
+    const gh = h >> 1;
+    if (gw < 16 || gh < 16) return [];
+    const core = new Uint8Array(gw * gh);
+    const r = 2; /* 5x5 box = 25 pixels */
+    for (let gy = 2; gy < gh - 2; gy++) {
+      const y = gy * 2;
+      const y0 = y - r, y1 = y + r + 1;
+      const rTop = y0 * stride, rBot = y1 * stride;
+      const grow = gy * gw;
+      for (let gx = 2; gx < gw - 2; gx++) {
+        const x = gx * 2;
+        const x0 = x - r, x1 = x + r + 1;
+        const sum = sat[rBot + x1] - sat[rTop + x1] - sat[rBot + x0] + sat[rTop + x0];
+        if (sum >= 9) core[grow + gx] = 1;
+      }
+    }
+
+    /* connected components on core QR density mask */
+    const seen = new Uint8Array(gw * gh);
+    const q = new Int32Array(gw * gh);
+    const candidates: { quad: CardCorners; score: number }[] = [];
+
+    for (let gy = 2; gy < gh - 2; gy++) {
+      for (let gx = 2; gx < gw - 2; gx++) {
+        const start = gy * gw + gx;
+        if (seen[start] || core[start] === 0) continue;
+        let head = 0, tail = 0;
+        q[tail++] = start;
+        seen[start] = 1;
+        let minX = gx, maxX = gx, minY = gy, maxY = gy, area = 0;
+
+        while (head < tail) {
+          const cur = q[head++];
+          const cx = cur % gw, cy = (cur - cx) / gw;
+          area++;
+          if (cx < minX) minX = cx;
+          if (cx > maxX) maxX = cx;
+          if (cy < minY) minY = cy;
+          if (cy > maxY) maxY = cy;
+          const nbs = [cur - 1, cur + 1, cur - gw, cur + gw];
+          for (const ni of nbs) {
+            if (ni < gw || ni >= gw * (gh - 1) || seen[ni] || core[ni] === 0) continue;
+            seen[ni] = 1;
+            q[tail++] = ni;
+          }
+        }
+
+        const bw = maxX - minX + 1;
+        const bh = maxY - minY + 1;
+        /* QR size in 2x coords: ~6..80 (12..160 px in search frame) */
+        if (bw < 6 || bh < 6 || bw > gw * 0.36 || bh > gh * 0.42) continue;
+        if (bw > bh * 2.6 || bh > bw * 2.6) continue;
+        const fill = area / (bw * bh);
+        if (fill < 0.42) continue;
+
+        /* verify surrounding margin in full-res is mostly pale cream paper */
+        const fx0 = Math.max(2, minX * 2 - 2), fx1 = Math.min(w - 3, (maxX + 1) * 2 + 2);
+        const fy0 = Math.max(2, minY * 2 - 2), fy1 = Math.min(h - 3, (maxY + 1) * 2 + 2);
+        const pad = Math.max(4, Math.round(Math.min(fx1 - fx0, fy1 - fy0) * 0.25));
+        let ringPale = 0, ringTot = 0;
+        for (let k = 0; k < 8; k++) {
+          const t = (k + 0.5) / 8;
+          const rx = Math.round(fx0 + (fx1 - fx0) * t);
+          const ry = Math.round(fy0 + (fy1 - fy0) * t);
+          const samples: [number, number][] = [
+            [rx, fy0 - pad],
+            [rx, fy1 + pad],
+            [fx0 - pad, ry],
+            [fx1 + pad, ry],
+          ];
+          for (const [sx, sy] of samples) {
+            if (sx < 1 || sy < 1 || sx >= w - 1 || sy >= h - 1) continue;
+            ringTot++;
+            if (pale[sy * w + sx] === 1) ringPale++;
+          }
+        }
+        if (ringTot < 12 || ringPale / ringTot < 0.62) continue;
+
+        /* collect full-res neutral-ink dark pixels strictly inside the dense QR core (prevents caption bleed) */
+        const darkPts: Point[] = [];
+        for (let y = fy0; y <= fy1; y++) {
+          const gy2 = Math.max(0, Math.min(gh - 1, y >> 1));
+          const row = y * w;
+          for (let x = fx0; x <= fx1; x++) {
+            const gx2 = Math.max(0, Math.min(gw - 1, x >> 1));
+            const idx = row + x;
+            if (core[gy2 * gw + gx2] === 1 && darkMask[idx] === 1 && !isRedOrGreenInk(c1[idx], c2[idx])) {
+              darkPts.push({ x, y });
+            }
+          }
+        }
+        if (darkPts.length < 30) continue;
+
+        const obb = fitMinAreaRect(darkPts);
+        if (!obb) continue;
+        const ref = this.refineQrBoundary(obb);
+        const sObb = this.scoreQrBox(obb);
+        const sRef = ref ? this.scoreQrBox(ref) : 0;
+        /* prefer refined boundary when valid (tighter outer QR edges), else fall back to OBB */
+        const bestQuad = ref && sRef >= 0.40 ? ref : obb;
+        const qrScore = Math.max(sObb, sRef);
+        if (qrScore < 0.40) continue;
+
+        candidates.push({ quad: bestQuad, score: qrScore });
+      }
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+    const out: QrDetection[] = [];
+    for (const c of candidates.slice(0, 2)) {
+      /* estimate local paper brightness around QR so caption scoring works under dim/warm light too */
+      const qx = Math.round((c.quad[0].x + c.quad[2].x) * 0.5);
+      const qy = Math.round((c.quad[0].y + c.quad[2].y) * 0.5);
+      const qSpan = Math.max(12, Math.round(Math.hypot(c.quad[2].x - c.quad[0].x, c.quad[2].y - c.quad[0].y) * 0.85));
+      const localPaper = this.boxMean(
+        Math.max(0, qx - qSpan),
+        Math.max(0, qy - qSpan),
+        Math.min(w - 1, qx + qSpan),
+        Math.min(h - 1, qy + qSpan),
+      ) * 1.12;
+      /* score all 4 rotations by caption-below-QR asymmetry using stable AFFINE QR extrapolation */
+      const rots: { corners: CardCorners; capScore: number }[] = [];
+      for (let rot = 0; rot < 4; rot++) {
+        const turned: CardCorners = [
+          c.quad[rot % 4],
+          c.quad[(rot + 1) % 4],
+          c.quad[(rot + 2) % 4],
+          c.quad[(rot + 3) % 4],
+        ];
+        const H = affineFromQrCorners(turned);
+        const capScore = this.scoreCaptionAsymmetry(H, Math.min(240, Math.max(80, localPaper)));
+        rots.push({ corners: turned, capScore });
+      }
+      rots.sort((a, b) => b.capScore - a.capScore);
+      for (const r of rots) {
+        out.push({ corners: r.corners, finders: null, confidence: c.score });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Projects from a detected QR code out to the 4 printed corner L-brackets, snaps onto them,
+   * verifies the full scene-plane design, and solves 6-DoF PnP.
+   */
+  private expandQrToCardPlane(
+    qr: QrDetection,
+    focal: number,
+    px: number,
+    py: number,
+    previous: CardCorners | null,
+    aspect: number,
+  ): { result: DetectionResult; score: number } | null {
+    const { u0, u1, v0, v1 } = CARD_DESIGN.qr;
+    const qrCorrs: Correspondence[] = [
+      { u: u0, v: v0, x: qr.corners[0].x, y: qr.corners[0].y, weight: 1 },
+      { u: u1, v: v0, x: qr.corners[1].x, y: qr.corners[1].y, weight: 1 },
+      { u: u1, v: v1, x: qr.corners[2].x, y: qr.corners[2].y, weight: 1 },
+      { u: u0, v: v1, x: qr.corners[3].x, y: qr.corners[3].y, weight: 1 },
+    ];
+    /* Use AFFINE extrapolation (h6=0, h7=0) from the small central QR box out to the 4 L-brackets!
+       Projective extrapolation from a ~30px QR amplifies 1px edge noise by ~100x at the card corners,
+       whereas affine extrapolation lands every bracket cleanly within ~15-40px of its true position. */
+    const Hqr = affineFromQrCorners(qr.corners);
+    const roughCorners = projectOuterCornersFromH(Hqr);
+    if (!roughCorners || !isConvex(roughCorners)) return null;
+
+    const frame = this.w * this.h;
+    const roughArea = polygonArea(roughCorners);
+    if (roughArea < frame * MIN_AREA_FRACTION || roughArea > frame * 2.4) return null;
+
+    /* quick pre-check on caption asymmetry before doing wider bracket search (saves time on rotated blobs) */
+    const paperRef = this.samplePaperInterior(roughCorners);
+    if (!paperRef || paperRef.luma < 45 || paperRef.paleRatio < 0.45) return null;
+
+    if (!qr.finders) {
+      /* only skip clearly upside-down orientations before searching the 4 L-brackets */
+      const cap = this.scoreCaptionAsymmetry(Hqr, paperRef.luma);
+      if (cap < -0.25) return null;
+    }
+
+    /* Extrapolating ~10x from the small central QR to the 4 L-brackets under steep perspective
+       foreshortening can shift outer corners by up to ~16% of card diagonal: use a generous
+       Pass 1 search radius (fast thanks to dark-vertex early-exit!), then tighten on Pass 2! */
+    const roughDiag = Math.hypot(roughCorners[2].x - roughCorners[0].x, roughCorners[2].y - roughCorners[0].y);
+    const searchRad1 = Math.max(28, Math.min(96, Math.round(roughDiag * 0.22)));
+    let brackets = this.refineAllBrackets(Hqr, searchRad1, paperRef.luma);
+    let lockedCount = brackets.filter((b) => b.locked).length;
+
+    /* Pass 2 & Pass 3: iteratively tighten homography from locked brackets + QR until all visible brackets lock */
+    for (let pass = 0; pass < 2 && lockedCount >= 2; pass++) {
+      const passCorrs: Correspondence[] = [];
+      for (let i = 0; i < 4; i++) {
+        if (brackets[i].locked) {
+          const sp = CARD_DESIGN.brackets[i];
+          passCorrs.push({ u: sp.u, v: sp.v, x: brackets[i].x, y: brackets[i].y, weight: 1.0 });
+        }
+      }
+      if (lockedCount < 4) {
+        for (const q of qrCorrs) passCorrs.push({ ...q, weight: lockedCount === 3 ? 0.40 : 0.55 });
+      }
+      const Hnext = fitHomographyFromCorrespondences(passCorrs);
+      if (!Hnext) break;
+      const rad = pass === 0 ? Math.max(14, Math.min(38, Math.round(roughDiag * 0.09))) : Math.max(10, Math.min(20, Math.round(roughDiag * 0.045)));
+      const nextBrackets = this.refineAllBrackets(Hnext, rad, paperRef.luma);
+      const nextCount = nextBrackets.filter((b) => b.locked).length;
+      if (nextCount >= lockedCount) {
+        brackets = nextBrackets;
+        if (nextCount === 4 && lockedCount === 4) break;
+        lockedCount = nextCount;
+      } else {
+        break;
+      }
+    }
+
+    /* Require at least 2 locked L-brackets (allows zoomed-in frames where 2 brackets clip off-screen) */
+    if (lockedCount < 2) return null;
+
+    /* Assemble final multi-fiducial correspondences */
+    const finalCorrs: Correspondence[] = [];
+    for (let i = 0; i < 4; i++) {
+      if (brackets[i].locked) {
+        const sp = CARD_DESIGN.brackets[i];
+        finalCorrs.push({ u: sp.u, v: sp.v, x: brackets[i].x, y: brackets[i].y, weight: 1.0 });
+      }
+    }
+    const qWeight = lockedCount >= 4 ? 0.25 : lockedCount === 3 ? 0.55 : 0.85;
+    for (const q of qrCorrs) finalCorrs.push({ ...q, weight: qWeight });
+
+    const Hfinal = fitHomographyFromCorrespondences(finalCorrs);
+    if (!Hfinal) return null;
+    const fittedCorners = projectOuterCornersFromH(Hfinal);
+    if (!fittedCorners || !isConvex(fittedCorners)) return null;
+
+    const pose = solveCardPoseMultiPoint(finalCorrs, fittedCorners, focal, px, py, aspect);
+    if (!pose || pose.reprojError > 7.5) return null;
+    if (pose.aspect < MIN_ASPECT * 0.85 || pose.aspect > MAX_ASPECT * 1.15) return null;
+
+    const finalCorners = projectCardCorners(pose, aspect, focal, px, py);
+    if (!finalCorners || !isConvex(finalCorners)) return null;
+
+    const area = polygonArea(finalCorners);
+    if (area < frame * MIN_AREA_FRACTION || area > frame * MAX_AREA_FRACTION) return null;
+
+    /* Full scene-plane verification (rejects wish half, unfolded card, flipped orientation, random paper) */
+    const verification = this.verifyScenePlane(finalCorners, brackets, qr);
+    if (!this.acceptsVerification(verification, qr.finders !== null)) return null;
+
+    const lightInfo = this.samplePaperInterior(finalCorners);
+    if (!lightInfo || lightInfo.paleRatio < 0.46) return null;
+
+    const Hproj = uvToScreenHomography(finalCorners);
+    const finalBrackets: CardAnchors = CARD_DESIGN.brackets.map((sp, i) => {
+      const b = brackets[i];
+      if (b.locked) return { x: b.x, y: b.y, confidence: b.confidence, status: "locked" as const };
+      const p = Hproj ? applyHomography(Hproj, sp.u, sp.v) : { x: b.x, y: b.y };
+      return { x: p.x, y: p.y, confidence: 0.45, status: "imagined" as const };
+    }) as CardAnchors;
+
+    const outerAnchors: CardAnchors = finalCorners.map((c, i) => ({
+      x: c.x,
+      y: c.y,
+      confidence: finalBrackets[i].confidence,
+      status: finalBrackets[i].status,
+    })) as CardAnchors;
+
+    const reprojFit = Math.max(0, 1 - pose.reprojError / 8);
+    let continuityBonus = 0;
+    if (previous) {
+      const d =
+        (Math.hypot(finalCorners[0].x - previous[0].x, finalCorners[0].y - previous[0].y) +
+          Math.hypot(finalCorners[1].x - previous[1].x, finalCorners[1].y - previous[1].y) +
+          Math.hypot(finalCorners[2].x - previous[2].x, finalCorners[2].y - previous[2].y) +
+          Math.hypot(finalCorners[3].x - previous[3].x, finalCorners[3].y - previous[3].y)) /
+        (4 * Math.hypot(this.w, this.h));
+      continuityBonus = Math.max(0, 1 - d * 3.5) * 0.12;
+    }
+
+    const score =
+      verification.total * 0.62 +
+      (lockedCount / 4) * 0.22 +
+      reprojFit * 0.10 +
+      (qr.finders ? 0.08 : 0) +
+      continuityBonus;
+
+    return {
+      score,
+      result: {
+        corners: finalCorners,
+        anchors: outerAnchors,
+        pose,
+        mode: "detected",
+        confidence: Math.min(1, verification.total),
+        light: { r: lightInfo.r / 255, g: lightInfo.g / 255, b: lightInfo.b / 255, luma: lightInfo.luma / 255 },
+        fiducials: {
+          brackets: finalBrackets,
+          qrCorners: qr.corners,
+          qrFinders: qr.finders,
+          verification,
+        },
+      },
+    };
+  }
+
+  /* ==========================================================================
+   * 4 Corner L-Bracket ("Little 4 Arrows") Detector & Sub-Pixel Refiner
+   * ========================================================================== */
+
+  private refineAllBrackets(H: number[], searchRadius: number, paperLuma: number): [BracketLock, BracketLock, BracketLock, BracketLock] {
+    return CARD_DESIGN.brackets.map((spec) =>
+      this.refineSingleBracket(H, spec, searchRadius, paperLuma),
+    ) as [BracketLock, BracketLock, BracketLock, BracketLock];
+  }
+
+  /**
+   * Locates one printed L-bracket corner in a local search window around H(spec.u, spec.v):
+   * 1. Evaluates an oriented achromatic dark-ridge L-corner matched filter (requiring BOTH arms
+   *    present, NO dark continuation past the corner, and bright cream paper inside the elbow).
+   * 2. Fits sub-pixel dark-ridge lines to both arms and intersects them for ~0.2px precision.
+   */
+  private refineSingleBracket(
+    H: number[],
+    spec: (typeof CARD_DESIGN.brackets)[number],
+    radius: number,
+    paperLuma: number,
+  ): BracketLock {
+    const { w, h } = this;
+    const p0 = applyHomography(H, spec.u, spec.v);
+    const pH = applyHomography(H, spec.u + spec.du, spec.v);
+    const pV = applyHomography(H, spec.u, spec.v + spec.dv);
+
+    const vecHx = pH.x - p0.x, vecHy = pH.y - p0.y;
+    const vecVx = pV.x - p0.x, vecVy = pV.y - p0.y;
+    const lenH = Math.hypot(vecHx, vecHy);
+    const lenV = Math.hypot(vecVx, vecVy);
+
+    if (
+      lenH < 4.5 || lenV < 4.5 || lenH > Math.max(w, h) * 0.25 || lenV > Math.max(w, h) * 0.25 ||
+      p0.x < -radius || p0.y < -radius || p0.x >= w + radius || p0.y >= h + radius
+    ) {
+      return { x: p0.x, y: p0.y, confidence: 0, locked: false };
+    }
+
+    /* unit directions and perpendicular normals for each arm */
+    const uhx = vecHx / lenH, uhy = vecHy / lenH;
+    const uvx = vecVx / lenV, uvy = vecVy / lenV;
+    const nhx = -uhy, nhy = uhx;
+    const nvx = -uvy, nvy = uvx;
+    const flankD = Math.max(2.2, Math.min(4.2, Math.min(lenH, lenV) * 0.22));
+    const minContrast = Math.max(9.5, paperLuma * 0.065);
+
+    /* Achromatic thin-line dark-valley score at point (x, y) perpendicular to (nx, ny) */
+    const ridgeAt = (x: number, y: number, nx: number, ny: number, dilate: boolean): number => {
+      if (x < 3 || y < 3 || x >= w - 3 || y >= h - 3) return 0;
+      const ix = x | 0, iy = y | 0;
+      const idx = iy * w + ix;
+      /* reject red candy-cane stripes/stamp AND dark forest-green stripes, while keeping warm-lit grey ink! */
+      if (isRedOrGreenInk(this.c1[idx], this.c2[idx])) return 0;
+
+      let center = this.sampleGray(x, y);
+      if (dilate) {
+        for (const off of [-1.6, -0.8, 0.8, 1.6]) {
+          const v = this.sampleGray(x + nx * off, y + ny * off);
+          if (v < center) center = v;
+        }
+      }
+      const pA = this.sampleGray(x + nx * flankD, y + ny * flankD);
+      const pB = this.sampleGray(x - nx * flankD, y - ny * flankD);
+      /* require paper on both sides of the thin bracket arm */
+      const flankMin = pA < pB ? pA : pB;
+      if (flankMin < paperLuma * 0.54) return 0;
+      const diff = flankMin - center;
+      return diff > 4.5 ? diff : 0;
+    };
+
+    const evalCorner = (cx: number, cy: number, dilate: boolean): number => {
+      /* interior elbow must be bright cream paper (rejects filled dark shapes & red stamp) */
+      const ex = cx + vecHx * 0.55 + vecVx * 0.55;
+      const ey = cy + vecHy * 0.55 + vecVy * 0.55;
+      if (ex < 2 || ey < 2 || ex >= w - 2 || ey >= h - 2) return 0;
+      const eIdx = (ey | 0) * w + (ex | 0);
+      if (this.gray[eIdx] < paperLuma * 0.56 || this.c1[eIdx] > 32) return 0;
+
+      /* outer corner margin (between L-bracket and candy-cane border) must also be bright cream paper */
+      const ox = cx - vecHx * 0.25 - vecVx * 0.25;
+      const oy = cy - vecHy * 0.25 - vecVy * 0.25;
+      if (ox >= 2 && oy >= 2 && ox < w - 2 && oy < h - 2) {
+        const oIdx = (oy | 0) * w + (ox | 0);
+        if (this.gray[oIdx] < paperLuma * 0.50 || this.c1[oIdx] > 30) return 0;
+      }
+
+      let sumH = 0, hitsH = 0;
+      let sumV = 0, hitsV = 0;
+      const samples = 6;
+      for (let k = 0; k < samples; k++) {
+        const t = 0.14 + (0.76 * k) / (samples - 1);
+        const rH = ridgeAt(cx + vecHx * t, cy + vecHy * t, nhx, nhy, dilate);
+        const rV = ridgeAt(cx + vecVx * t, cy + vecVy * t, nvx, nvy, dilate);
+        sumH += rH;
+        sumV += rV;
+        if (rH > minContrast * 0.58) hitsH++;
+        if (rV > minContrast * 0.58) hitsV++;
+      }
+      if (hitsH < 3 || hitsV < 3) return 0;
+
+      const meanH = sumH / samples;
+      const meanV = sumV / samples;
+      const bothMin = meanH < meanV ? meanH : meanV;
+      if (bothMin < minContrast * 0.65) return 0;
+
+      /* penalize dark lines continuing PAST the corner (kills ruled writing lines & T-junctions) */
+      let extPenalty = 0;
+      for (let k = 0; k < 2; k++) {
+        const t = 0.24 + k * 0.28;
+        extPenalty += ridgeAt(cx - vecHx * t, cy - vecHy * t, nhx, nhy, false);
+        extPenalty += ridgeAt(cx - vecVx * t, cy - vecVy * t, nvx, nvy, false);
+      }
+      extPenalty *= 0.25;
+
+      /* slight distance prior to stay near prediction when scores tie */
+      const dist = Math.hypot(cx - p0.x, cy - p0.y);
+      const prior = 1 - 0.16 * (dist / (radius + 1));
+      return (bothMin * 0.65 + (meanH + meanV) * 0.175 - extPenalty * 0.65) * prior;
+    };
+
+    /* Coarse pass with O(1) dark-vertex early-exit (skips ~95% blank paper pixels!) */
+    const bx0 = Math.round(p0.x), by0 = Math.round(p0.y);
+    const step = radius > 16 ? 2 : 1;
+    const cornerDarkCeiling = paperLuma - minContrast * 0.45;
+    let bestX = bx0, bestY = by0, bestScore = 0;
+
+    for (let dy = -radius; dy <= radius; dy += step) {
+      const cy = by0 + dy;
+      if (cy < 4 || cy >= h - 4) continue;
+      const rowC = cy * w;
+      for (let dx = -radius; dx <= radius; dx += step) {
+        const cx = bx0 + dx;
+        if (cx < 4 || cx >= w - 4) continue;
+        /* fast vertex pre-check: at least one pixel near the corner vertex must be darker than paper */
+        const gC = this.gray[rowC + cx];
+        if (
+          gC > cornerDarkCeiling &&
+          this.gray[rowC + cx - 1] > cornerDarkCeiling &&
+          this.gray[rowC + cx + 1] > cornerDarkCeiling &&
+          this.gray[rowC - w + cx] > cornerDarkCeiling &&
+          this.gray[rowC + w + cx] > cornerDarkCeiling
+        ) {
+          continue;
+        }
+        const s = evalCorner(cx, cy, step > 1);
+        if (s > bestScore) {
+          bestScore = s;
+          bestX = cx;
+          bestY = cy;
+        }
+      }
+    }
+
+    /* Fine 1px pass around coarse peak */
+    if (step > 1 && bestScore > 0) {
+      const cx0 = bestX, cy0 = bestY;
+      const keepTol = radius > 24;
+      bestScore = 0;
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          const s = evalCorner(cx0 + dx, cy0 + dy, keepTol);
+          if (s > bestScore) {
+            bestScore = s;
+            bestX = cx0 + dx;
+            bestY = cy0 + dy;
+          }
+        }
+      }
+    }
+
+    if (bestScore < minContrast * 0.72) {
+      return { x: p0.x, y: p0.y, confidence: 0, locked: false };
+    }
+
+    /* Sub-pixel refinement: fit dark-ridge lines along Arm H and Arm V and intersect */
+    const fitArmLine = (vx: number, vy: number, nx: number, ny: number): Line | null => {
+      const pts: WeightedPoint[] = [];
+      const steps = Math.max(6, Math.min(12, Math.round(Math.hypot(vx, vy) * 0.6)));
+      for (let k = 0; k < steps; k++) {
+        const t = 0.15 + (0.76 * k) / (steps - 1);
+        const sx = bestX + vx * t;
+        const sy = bestY + vy * t;
+        let bD = 0, bVal = 0;
+        const vals = [0, 0, 0, 0, 0, 0, 0]; /* d = -3..+3 */
+        for (let di = -3; di <= 3; di++) {
+          const v = ridgeAt(sx + nx * di, sy + ny * di, nx, ny, false);
+          vals[di + 3] = v;
+          if (v > bVal) { bVal = v; bD = di; }
+        }
+        if (bVal < minContrast * 0.55) continue;
+        let sub = 0;
+        const idx = bD + 3;
+        if (idx > 0 && idx < 6) {
+          const denom = vals[idx - 1] - 2 * vals[idx] + vals[idx + 1];
+          if (denom < -1e-3) sub = Math.max(-0.5, Math.min(0.5, (0.5 * (vals[idx - 1] - vals[idx + 1])) / denom));
+        }
+        pts.push({ x: sx + nx * (bD + sub), y: sy + ny * (bD + sub), w: bVal });
+      }
+      if (pts.length < 4) return null;
+      return fitLineWeighted(pts);
+    };
+
+    const lineH = fitArmLine(vecHx, vecHy, nhx, nhy);
+    const lineV = fitArmLine(vecVx, vecVy, nvx, nvy);
+    let rx = bestX, ry = bestY;
+    if (lineH && lineV) {
+      const inter = intersect(lineH, lineV);
+      if (inter && Math.hypot(inter.x - bestX, inter.y - bestY) < 3.2) {
+        rx = inter.x;
+        ry = inter.y;
+      }
+    }
+
+    const conf = Math.min(1, bestScore / Math.max(28, paperLuma * 0.28));
+    return { x: rx, y: ry, confidence: conf, locked: true };
+  }
+
+  /* ==========================================================================
+   * Local QR Code Boundary Refiner & Scorer
+   * ========================================================================== */
+
+  private refineQrLocally(Hpred: number[], paperLuma: number): QrDetection | null {
+    const predQuad = projectQrFromH(Hpred);
+    const refined = this.refineQrBoundary(predQuad);
+    const quad = refined ?? predQuad;
+    const score = this.scoreQrBox(quad, paperLuma);
+    if (score < 0.36) return null;
+    return { corners: quad, finders: null, confidence: score };
+  }
+
+  /**
+   * Refines the 4 outer dark edges of the QR square (dark QR modules inside, cream quiet zone outside)
+   * to sub-pixel precision so the QR corners accurately capture perspective tilt.
+   */
+  private refineQrBoundary(quad: CardCorners): CardCorners | null {
+    const cx = (quad[0].x + quad[1].x + quad[2].x + quad[3].x) * 0.25;
+    const cy = (quad[0].y + quad[1].y + quad[2].y + quad[3].y) * 0.25;
+    const lines: Line[] = [];
+
+    for (let s = 0; s < 4; s++) {
+      const a = quad[s], b = quad[(s + 1) % 4];
+      const len = Math.hypot(b.x - a.x, b.y - a.y);
+      if (len < 10) return null;
+      let nx = -(b.y - a.y) / len, ny = (b.x - a.x) / len;
+      if ((cx - a.x) * nx + (cy - a.y) * ny < 0) { nx = -nx; ny = -ny; }
+
+      const samples = Math.max(8, Math.min(18, Math.round(len * 0.45)));
+      /* keep search radius tight (±3..4px) so the bottom QR edge never leaps across the blank gap onto caption text */
+      const rad = Math.max(2, Math.min(4, Math.round(len * 0.11)));
+      const pts: WeightedPoint[] = [];
+
+      for (let k = 0; k < samples; k++) {
+        const t = 0.08 + (0.84 * k) / (samples - 1);
+        const sx = a.x + (b.x - a.x) * t;
+        const sy = a.y + (b.y - a.y) * t;
+
+        /* step outward->inward to find the transition from bright quiet zone to dark QR ink */
+        let bestD = 0, bestGrad = 0;
+        for (let d = -rad; d <= rad; d++) {
+          const outG = this.sampleGray(sx + nx * (d - 1.4), sy + ny * (d - 1.4));
+          const inG = this.sampleGray(sx + nx * (d + 1.4), sy + ny * (d + 1.4));
+          const grad = outG - inG;
+          if (grad > bestGrad) {
+            bestGrad = grad;
+            bestD = d;
+          }
+        }
+        if (bestGrad < 22) continue;
+        pts.push({ x: sx + nx * bestD, y: sy + ny * bestD, w: bestGrad });
+      }
+
+      if (pts.length < 4) return null;
+      const fitted = fitLineRobust(pts, 4);
+      if (!fitted) return null;
+      lines.push(fitted.line);
+    }
+
+    const out: Point[] = [];
+    for (let s = 0; s < 4; s++) {
+      const p = intersect(lines[(s + 3) % 4], lines[s]);
+      if (!p) return null;
+      out.push(p);
+    }
+    if (!isConvex(out)) return null;
+    /* guard against runaway collapse or blowup */
+    const oldArea = polygonArea(quad);
+    const newArea = polygonArea(out);
+    if (newArea < oldArea * 0.55 || newArea > oldArea * 1.65) return null;
+    return out as CardCorners;
+  }
+
+  /** Scores how strongly a 4-corner box matches a high-transition dark QR code inside a pale quiet zone. */
+  private scoreQrBox(quad: CardCorners, knownPaperLuma?: number): number {
+    const H = uvToScreenHomography(quad);
+    if (!H) return 0;
+
+    /* Rotation-invariant quiet-zone check: measure all 4 sides separately and take the 3 cleanest
+       sides (since the caption text sits close to the bottom side of the QR code at any rotation). */
+    const sideSpecs: [number, number][][] = [[], [], [], []];
+    for (let i = 0; i < 6; i++) {
+      const t = 0.08 + (0.84 * i) / 5;
+      sideSpecs[0].push([t, -0.24]); /* top */
+      sideSpecs[1].push([1.24, t]);  /* right */
+      sideSpecs[2].push([t, 1.24]);  /* bottom */
+      sideSpecs[3].push([-0.24, t]); /* left */
+    }
+    const sideStats = sideSpecs.map((pts) => {
+      let sum = 0, cnt = 0;
+      const vals: number[] = [];
+      for (const [u, v] of pts) {
+        const p = applyHomography(H, u, v);
+        if (p.x < 1 || p.y < 1 || p.x >= this.w - 1 || p.y >= this.h - 1) continue;
+        const g = this.sampleGray(p.x, p.y);
+        sum += g; cnt++; vals.push(g);
+      }
+      return { mean: cnt > 0 ? sum / cnt : 0, cnt, vals };
+    });
+    /* sort brightest (cleanest) 3 sides to estimate paper luma without text contamination */
+    const cleanSides = sideStats.filter((s) => s.cnt >= 3).sort((a, b) => b.mean - a.mean).slice(0, 3);
+    let qzSum = 0, qzCount = 0;
+    for (const s of cleanSides) {
+      for (const g of s.vals) { qzSum += g; qzCount++; }
+    }
+    const paperLuma = qzCount >= 6 ? qzSum / qzCount : knownPaperLuma ?? 180;
+    if (paperLuma < 45) return 0;
+
+    const qzThresh = paperLuma - Math.max(22, paperLuma * 0.20);
+    let qzDark = 0;
+    for (const s of cleanSides) {
+      for (const g of s.vals) if (g < qzThresh) qzDark++;
+    }
+    const qzDarkFrac = qzCount > 0 ? qzDark / qzCount : 0;
+    if (qzDarkFrac > 0.22) return 0; /* surrounding quiet zone is not clean paper */
+
+    /* Sample 11x11 grid inside the QR box and threshold at the adaptive midpoint between
+       surrounding paper brightness and the darkest QR modules (handles bilinear downsampling cleanly!) */
+    const G = 11;
+    const gridLuma = new Float32Array(G * G);
+    const gridValid = new Uint8Array(G * G);
+    const lumaVals: number[] = [];
+    let validCount = 0;
+    for (let gy = 0; gy < G; gy++) {
+      const v = (gy + 0.5) / G;
+      for (let gx = 0; gx < G; gx++) {
+        const u = (gx + 0.5) / G;
+        const p = applyHomography(H, u, v);
+        if (p.x < 1 || p.y < 1 || p.x >= this.w - 1 || p.y >= this.h - 1) continue;
+        const gi = gy * G + gx;
+        const lum = this.sampleGray(p.x, p.y);
+        gridLuma[gi] = lum;
+        gridValid[gi] = 1;
+        lumaVals.push(lum);
+        validCount++;
+      }
+    }
+    if (validCount < 55) return 0;
+
+    lumaVals.sort((a, b) => a - b);
+    const p15 = lumaVals[Math.floor(lumaVals.length * 0.15)];
+    const p85 = lumaVals[Math.floor(lumaVals.length * 0.85)];
+    const contrast = paperLuma - p15;
+    if (contrast < Math.max(26, paperLuma * 0.20)) return 0; /* no genuine dark QR ink */
+    const internalRange = p85 - p15;
+    if (internalRange < Math.max(14, contrast * 0.18)) return 0; /* rejects solid uniform dark blobs */
+
+    /* Threshold at the QR box's own internal midpoint (works even when blur softens white modules!) */
+    const midThresh = (p15 + p85) * 0.5;
+    const gridDark = new Uint8Array(G * G);
+    let darkCount = 0, chromaCount = 0;
+    for (let gy = 0; gy < G; gy++) {
+      const v = (gy + 0.5) / G;
+      for (let gx = 0; gx < G; gx++) {
+        const gi = gy * G + gx;
+        if (!gridValid[gi]) continue;
+        if (gridLuma[gi] < midThresh) {
+          gridDark[gi] = 1;
+          darkCount++;
+          const u = (gx + 0.5) / G;
+          const p = applyHomography(H, u, v);
+          const idx = (p.y | 0) * this.w + (p.x | 0);
+          if (isRedOrGreenInk(this.c1[idx], this.c2[idx])) chromaCount++;
+        }
+      }
+    }
+    const darkFrac = darkCount / validCount;
+    if (darkFrac < 0.20 || darkFrac > 0.84) return 0;
+    if (darkCount > 0 && chromaCount / darkCount > 0.25) return 0; /* QR must be neutral dark ink */
+
+    /* 2D spatial activity: both horizontal AND vertical gradients/transitions must be strong
+       (kills solid black patches AND kills horizontal ruled writing lines!) */
+    let hTrans = 0, vTrans = 0, hGrad = 0, vGrad = 0, pairs = 0;
+    for (let gy = 0; gy < G; gy++) {
+      for (let gx = 0; gx < G - 1; gx++) {
+        const a = gy * G + gx, b = a + 1;
+        if (gridDark[a] !== gridDark[b]) hTrans++;
+        hGrad += Math.abs(gridLuma[a] - gridLuma[b]);
+        pairs++;
+      }
+    }
+    for (let gy = 0; gy < G - 1; gy++) {
+      for (let gx = 0; gx < G; gx++) {
+        const a = gy * G + gx, b = a + G;
+        if (gridDark[a] !== gridDark[b]) vTrans++;
+        vGrad += Math.abs(gridLuma[a] - gridLuma[b]);
+      }
+    }
+    const minRate = Math.min(hTrans / pairs, vTrans / pairs);
+    const minGrad = Math.min(hGrad / pairs, vGrad / pairs) / Math.max(20, internalRange);
+    const texScore = Math.max(Math.min(1, minRate / 0.34), Math.min(1, minGrad / 0.32));
+    if (minRate < 0.12 && minGrad < 0.14) return 0;
+
+    const fillScore = 1 - Math.min(1, Math.abs(darkFrac - 0.50) / 0.38);
+    const qzScore = Math.max(0, 1 - qzDarkFrac * 4.0);
+    return fillScore * 0.30 + texScore * 0.50 + qzScore * 0.20;
+  }
+
+  /* ==========================================================================
+   * Full Scene-Plane Design Verifier & Wish-Half Rejection
+   * ========================================================================== */
+
+  private verifyScenePlane(
+    corners: CardCorners,
+    brackets: [BracketLock, BracketLock, BracketLock, BracketLock],
+    qrLocal: QrDetection | null,
+  ): DesignVerification {
+    const H = uvToScreenHomography(corners);
+    if (!H) {
+      return { total: 0, qrScore: 0, bracketScore: 0, captionScore: 0, borderScore: 0, lockedBrackets: 0, stampPenalty: 1 };
+    }
+
+    const paper = this.samplePaperInterior(corners);
+    const paperLuma = paper?.luma ?? 180;
+
+    /* 1. QR code score */
+    const qrQuad = qrLocal?.corners ?? projectQrFromH(H);
+    const qrScore = Math.max(qrLocal?.confidence ?? 0, this.scoreQrBox(qrQuad, paperLuma));
+
+    /* 2. 4 Corner L-brackets score */
+    let lockedBrackets = 0;
+    let bSum = 0;
+    for (const b of brackets) {
+      if (b.locked) {
+        lockedBrackets++;
+        bSum += b.confidence;
+      }
+    }
+    const bracketScore = (lockedBrackets / 4) * 0.65 + (bSum / 4) * 0.35;
+
+    /* 3. Caption text below QR vs blank paper above QR (breaks 180° flip) */
+    const captionScore = Math.max(0, this.scoreCaptionAsymmetry(H, paperLuma));
+
+    /* 4. 3-sided red-and-green candy-cane border (L, R, Bottom present; Top fold crease clear) */
+    const borderScore = this.scoreThreeSidedBorder(H, paperLuma);
+
+    /* 5. Negative check: red postmark stamp in top-right or bottom-left corner (wish half!) */
+    const stampPenalty = this.measureRedStampPenalty(H);
+
+    /* 6. Clean cream paper flanks left/right of QR (wish half has ruled writing lines here) */
+    const flankClean = this.measureCleanFlanks(H, paperLuma);
+
+    const raw =
+      qrScore * 0.34 +
+      bracketScore * 0.32 +
+      borderScore * 0.16 +
+      captionScore * 0.10 +
+      flankClean * 0.08 -
+      stampPenalty * 0.65;
+
+    return {
+      total: Math.max(0, Math.min(1, raw)),
+      qrScore,
+      bracketScore,
+      captionScore,
+      borderScore,
+      lockedBrackets,
+      stampPenalty,
+    };
+  }
+
+  private acceptsVerification(v: DesignVerification, hasQrFinders: boolean): boolean {
+    if (v.stampPenalty > 0.35) return false;
+    if (v.qrScore < 0.38) return false;
+    if (hasQrFinders) {
+      return v.lockedBrackets >= 2 && v.total >= 0.44;
+    }
+    /* require strong multi-fiducial corroboration (2+ brackets when zoomed in + strong caption/border, or 3+ brackets) */
+    if (v.lockedBrackets >= 3) {
+      return v.total >= 0.46 && (v.captionScore > 0.08 || v.borderScore > 0.35);
+    }
+    return v.lockedBrackets >= 2 && v.total >= 0.52 && v.captionScore > 0.25 && v.borderScore > 0.45;
+  }
+
+  /** Positive when dark text is below QR and blank paper is above QR; negative if upside-down. */
+  private scoreCaptionAsymmetry(H: number[], paperLuma: number): number {
+    const darkThresh = paperLuma - Math.max(16, paperLuma * 0.13);
+    const measureBand = (band: { u0: number; u1: number; v0: number; v1: number }): number => {
+      let dark = 0, total = 0;
+      for (let gy = 0; gy < 4; gy++) {
+        const v = band.v0 + ((band.v1 - band.v0) * (gy + 0.5)) / 4;
+        for (let gx = 0; gx < 14; gx++) {
+          const u = band.u0 + ((band.u1 - band.u0) * (gx + 0.5)) / 14;
+          const p = applyHomography(H, u, v);
+          if (p.x < 1 || p.y < 1 || p.x >= this.w - 1 || p.y >= this.h - 1) continue;
+          total++;
+          if (this.sampleGray(p.x, p.y) < darkThresh) dark++;
+        }
+      }
+      return total > 0 ? dark / total : 0;
+    };
+
+    const below = measureBand(CARD_DESIGN.caption);
+    const above = measureBand(CARD_DESIGN.aboveQrBlank);
+    if (below < 0.03 && above < 0.03) return 0;
+    return Math.max(-1, Math.min(1, (below - above * 1.4) * 5.5));
+  }
+
+  /**
+   * Scores the 3-sided red-and-green candy-cane border:
+   * - Present on Left (u~0.011), Right (u~0.988), and Bottom (v~0.983)
+   * - ABSENT on Top fold crease (v~0.014)
+   */
+  private scoreThreeSidedBorder(H: number[], paperLuma: number): number {
+    const { w, h, rgba, gray } = this;
+    const sideStripe = (pts: [number, number][]): { score: number; visible: number } => {
+      let reds = 0, greens = 0, vis = 0;
+      for (const [u, v] of pts) {
+        const p = applyHomography(H, u, v);
+        if (p.x < 1 || p.y < 1 || p.x >= w - 1 || p.y >= h - 1) continue;
+        vis++;
+        const idx = (p.y | 0) * w + (p.x | 0);
+        const pp = idx * 4;
+        const r = rgba[pp], g = rgba[pp + 1], b = rgba[pp + 2];
+        const l = gray[idx];
+        if (r - g > 22 && r - b > 16 && r > 55) reds++;
+        else if (g - r > 7 && g - b > 5 && l < paperLuma * 0.78) greens++;
+      }
+      if (vis < 6) return { score: 0.5, visible: vis }; /* side off-screen: neutral */
+      const chromaFrac = (reds + greens) / vis;
+      const bothColors = reds >= 2 && greens >= 2 ? 1 : reds >= 2 || greens >= 2 ? 0.65 : 0;
+      return { score: Math.min(1, chromaFrac * 2.2) * bothColors, visible: vis };
+    };
+
+    const leftPts: [number, number][] = [];
+    const rightPts: [number, number][] = [];
+    const botPts: [number, number][] = [];
+    const topPts: [number, number][] = [];
+    for (let k = 0; k < 18; k++) {
+      const t = 0.08 + (0.84 * k) / 17;
+      leftPts.push([0.010, t], [0.017, t]);
+      rightPts.push([0.990, t], [0.983, t]);
+      botPts.push([t, 0.986], [t, 0.975]);
+      topPts.push([t, 0.012], [t, 0.024]);
+    }
+
+    const L = sideStripe(leftPts);
+    const R = sideStripe(rightPts);
+    const B = sideStripe(botPts);
+    const T = sideStripe(topPts);
+
+    const presentMean = (L.score + R.score + B.score) / 3;
+    /* top crease should NOT have red/green candy-cane stripes */
+    const topClear = T.visible >= 6 ? Math.max(0, 1 - T.score * 1.8) : 0.7;
+    /* extra penalty if bottom lacks stripes while top has them (upside-down card!) */
+    const orientMatch = B.visible >= 6 && T.visible >= 6 && T.score > B.score + 0.15 ? 0 : 1;
+    return presentMean * (0.45 + 0.55 * topClear) * orientMatch;
+  }
+
+  /**
+   * Measures crimson-red ink density in the inner corners where the wish-writing half's circular
+   * "Merry Christmas" postmark stamp lives (TR upright or BL if rotated 180°).
+   * Uses high red-saturation ratio so a warm skin-toned finger/thumb holding a corner is never flagged!
+   */
+  private measureRedStampPenalty(H: number[]): number {
+    const { w, h, rgba } = this;
+    const zones = [
+      { u0: 0.76, u1: 0.94, v0: 0.06, v1: 0.28 }, /* TR stamp (upright wish half) */
+      { u0: 0.06, u1: 0.24, v0: 0.72, v1: 0.94 }, /* BL stamp (180° rotated wish half) */
+    ];
+    let maxRed = 0;
+    for (const z of zones) {
+      let reds = 0, total = 0;
+      for (let gy = 0; gy < 6; gy++) {
+        const v = z.v0 + ((z.v1 - z.v0) * (gy + 0.5)) / 6;
+        for (let gx = 0; gx < 6; gx++) {
+          const u = z.u0 + ((z.u1 - z.u0) * (gx + 0.5)) / 6;
+          const p = applyHomography(H, u, v);
+          if (p.x < 1 || p.y < 1 || p.x >= w - 1 || p.y >= h - 1) continue;
+          total++;
+          const pp = ((p.y | 0) * w + (p.x | 0)) * 4;
+          const r = rgba[pp], g = rgba[pp + 1], b = rgba[pp + 2];
+          /* true crimson red stamp ink: high r/g and r/b ratio (excludes warm skin tones) */
+          if (r > 70 && r - g > 38 && r > g * 1.65 && r > b * 1.55) reds++;
+        }
+      }
+      if (total >= 12) maxRed = Math.max(maxRed, reds / total);
+    }
+    return Math.min(1, maxRed * 5.0);
+  }
+
+  /** Measures how clean & uniform the cream paper zones flanking the QR code are. */
+  private measureCleanFlanks(H: number[], paperLuma: number): number {
+    const { w, h, pale } = this;
+    const darkThresh = paperLuma - Math.max(24, paperLuma * 0.20);
+    let clean = 0, total = 0;
+    for (const z of CARD_DESIGN.cleanFlanks) {
+      for (let gy = 0; gy < 5; gy++) {
+        const v = z.v0 + ((z.v1 - z.v0) * (gy + 0.5)) / 5;
+        for (let gx = 0; gx < 4; gx++) {
+          const u = z.u0 + ((z.u1 - z.u0) * (gx + 0.5)) / 4;
+          const p = applyHomography(H, u, v);
+          if (p.x < 1 || p.y < 1 || p.x >= w - 1 || p.y >= h - 1) continue;
+          total++;
+          const idx = (p.y | 0) * w + (p.x | 0);
+          if (pale[idx] === 1 && this.gray[idx] >= darkThresh) clean++;
+        }
+      }
+    }
+    return total > 0 ? clean / total : 0;
+  }
+
+  /* ==========================================================================
+   * Stage 3: Design-Verified Edge-Quad Fallback (Striped-Border Aware)
+   * ========================================================================== */
 
   private computeGradients() {
     const { w, h, gray, smoothL, c1, c2, smoothC1, smoothC2, gradMag, gradX, gradY, nms } = this;
     gradMag.fill(0);
     nms.fill(0);
 
-    /* 3x3 Gaussian blur on luminance & chroma: eliminates pixel-staircase angle jitter & camera noise */
     for (let y = 1; y < h - 1; y++) {
       const row = y * w, up = row - w, dn = row + w;
       for (let x = 1; x < w - 1; x++) {
@@ -324,9 +1744,7 @@ export class CardDetector {
     }
 
     for (let y = 2; y < h - 2; y++) {
-      const row = y * w;
-      const up = row - w;
-      const dn = row + w;
+      const row = y * w, up = row - w, dn = row + w;
       for (let x = 2; x < w - 2; x++) {
         const i = row + x;
         const gxl = -smoothL[up + x - 1] + smoothL[up + x + 1] - 2 * smoothL[row + x - 1] + 2 * smoothL[row + x + 1] - smoothL[dn + x - 1] + smoothL[dn + x + 1];
@@ -341,23 +1759,14 @@ export class CardDetector {
         const gy2 = -smoothC2[up + x - 1] - 2 * smoothC2[up + x] - smoothC2[up + x + 1] + smoothC2[dn + x - 1] + 2 * smoothC2[dn + x] + smoothC2[dn + x + 1];
         const m2 = Math.hypot(gx2, gy2) * 0.85;
 
-        /* combine luminance + colour magnitudes; take orientation from strongest channel */
         const mag = (ml + m1 + m2) * 0.25;
         gradMag[i] = mag;
-        if (ml >= m1 && ml >= m2) {
-          gradX[i] = gxl;
-          gradY[i] = gyl;
-        } else if (m1 >= m2) {
-          gradX[i] = gx1;
-          gradY[i] = gy1;
-        } else {
-          gradX[i] = gx2;
-          gradY[i] = gy2;
-        }
+        if (ml >= m1 && ml >= m2) { gradX[i] = gxl; gradY[i] = gyl; }
+        else if (m1 >= m2) { gradX[i] = gx1; gradY[i] = gy1; }
+        else { gradX[i] = gx2; gradY[i] = gy2; }
       }
     }
 
-    /* 4-direction Non-Maximum Suppression -> crisp 1-pixel edge ridges */
     for (let y = 3; y < h - 3; y++) {
       const row = y * w;
       for (let x = 3; x < w - 3; x++) {
@@ -366,45 +1775,35 @@ export class CardDetector {
         if (m < 5.5) continue;
         const ax = Math.abs(gradX[i]), ay = Math.abs(gradY[i]);
         let m1: number, m2: number;
-        if (ax > ay * 2.414) {
-          m1 = gradMag[i - 1]; m2 = gradMag[i + 1];
-        } else if (ay > ax * 2.414) {
-          m1 = gradMag[i - w]; m2 = gradMag[i + w];
-        } else if ((gradX[i] >= 0) === (gradY[i] >= 0)) {
-          m1 = gradMag[i - w - 1]; m2 = gradMag[i + w + 1];
-        } else {
-          m1 = gradMag[i - w + 1]; m2 = gradMag[i + w - 1];
-        }
+        if (ax > ay * 2.414) { m1 = gradMag[i - 1]; m2 = gradMag[i + 1]; }
+        else if (ay > ax * 2.414) { m1 = gradMag[i - w]; m2 = gradMag[i + w]; }
+        else if ((gradX[i] >= 0) === (gradY[i] >= 0)) { m1 = gradMag[i - w - 1]; m2 = gradMag[i + w + 1]; }
+        else { m1 = gradMag[i - w + 1]; m2 = gradMag[i + w - 1]; }
         if (m >= m1 && m >= m2) nms[i] = m;
       }
     }
   }
 
-  private detectByEdges(
+  private detectByDesignVerifiedEdges(
     focal: number,
     px: number,
     py: number,
     previous: CardCorners | null,
-    lockedAspect: number | null,
+    aspect: number,
   ): { result: DetectionResult; score: number } | null {
     const { w, h, nms, gradX, gradY, visited } = this;
     const minDim = Math.min(w, h);
     const maxDim = Math.max(w, h);
 
-    /* adaptive hysteresis thresholds from NMS magnitude histogram */
     const hist = new Int32Array(128);
     let edgeCount = 0;
     for (let i = 0; i < w * h; i++) {
       const v = nms[i];
-      if (v >= 5.5) {
-        hist[Math.min(127, v | 0)]++;
-        edgeCount++;
-      }
+      if (v >= 5.5) { hist[Math.min(127, v | 0)]++; edgeCount++; }
     }
     if (edgeCount < 80) return null;
 
-    let acc = 0;
-    let p85 = 16;
+    let acc = 0, p85 = 16;
     const target85 = edgeCount * 0.85;
     for (let b = 0; b < 128; b++) {
       acc += hist[b];
@@ -413,7 +1812,6 @@ export class CardDetector {
     const hiThresh = Math.max(9.5, Math.min(46, p85 * 0.58));
     const loThresh = Math.max(6.0, hiThresh * 0.45);
 
-    /* grow orientation-consistent straight line segments along NMS ridges */
     visited.fill(0);
     const rawSegs: Segment[] = [];
     const queue = this.stack;
@@ -425,14 +1823,10 @@ export class CardDetector {
       for (let x = 3; x < w - 3; x++) {
         const start = row + x;
         if (visited[start] !== 0 || nms[start] < hiThresh) continue;
-
         const sLen = Math.hypot(gradX[start], gradY[start]);
         if (sLen < 1e-4) continue;
-        const seedNx = gradX[start] / sLen;
-        const seedNy = gradY[start] / sLen;
-        let rnx = seedNx;
-        let rny = seedNy;
-
+        const seedNx = gradX[start] / sLen, seedNy = gradY[start] / sLen;
+        let rnx = seedNx, rny = seedNy;
         let qHead = 0, qTail = 0;
         queue[qTail++] = start;
         visited[start] = 1;
@@ -442,7 +1836,6 @@ export class CardDetector {
           const idx = queue[qHead++];
           const cx = idx % w, cy = (idx - cx) / w;
           pts.push({ x: cx, y: cy, w: nms[idx] });
-
           for (let dy = -1; dy <= 1; dy++) {
             const ny = cy + dy;
             if (ny < 3 || ny >= h - 3) continue;
@@ -455,7 +1848,6 @@ export class CardDetector {
               if (visited[j] !== 0 || nms[j] < loThresh) continue;
               const gl = Math.hypot(gradX[j], gradY[j]);
               if (gl < 1e-4) continue;
-              /* anchor to BOTH running normal AND seed normal so segments stay straight across staircases & corners */
               const gx = gradX[j] / gl, gy = gradY[j] / gl;
               const dotRun = gx * rnx + gy * rny;
               const dotSeed = gx * seedNx + gy * seedNy;
@@ -470,7 +1862,6 @@ export class CardDetector {
             }
           }
         }
-
         if (pts.length < 7) continue;
         let seg = buildSegment(pts);
         if (seg && seg.rms >= 2.2 && pts.length >= 14) {
@@ -485,47 +1876,36 @@ export class CardDetector {
     }
 
     if (rawSegs.length < 4) return null;
-
-    /* merge collinear fragments separated by staircase breaks, fingers, shadows, or low-contrast patches */
-    const segments = mergeSegments(rawSegs, maxDim * 0.28)
-      .filter((s) => s.len >= minMergedLen)
-      .slice(0, 32);
+    const segments = mergeSegments(rawSegs, maxDim * 0.28).filter((s) => s.len >= minMergedLen).slice(0, 32);
     if (segments.length < 4) return null;
 
-    /* build opposite-side parallel pairs */
     const pairs: { a: Segment; b: Segment; nx: number; ny: number; strength: number }[] = [];
     for (let i = 0; i < segments.length; i++) {
       const sa = segments[i];
       for (let j = i + 1; j < segments.length; j++) {
         const sb = segments[j];
         const dot = sa.line.nx * sb.line.nx + sa.line.ny * sb.line.ny;
-        if (Math.abs(dot) < 0.85) continue; /* allow up to ~31° perspective convergence */
-        /* ensure they are genuinely separated opposite sides, not double edges of the same border */
-        const sepA = Math.abs(sa.line.nx * sb.mx + sa.line.ny * sb.my - sa.line.d);
-        const sepB = Math.abs(sb.line.nx * sa.mx + sb.line.ny * sa.my - sb.line.d);
-        const sep = (sepA + sepB) * 0.5;
+        if (Math.abs(dot) < 0.84) continue;
+        const sep = (Math.abs(sa.line.nx * sb.mx + sa.line.ny * sb.my - sa.line.d) + Math.abs(sb.line.nx * sa.mx + sb.line.ny * sa.my - sb.line.d)) * 0.5;
         if (sep < minDim * 0.12) continue;
         const s = dot >= 0 ? 1 : -1;
-        const nx = sa.line.nx + s * sb.line.nx;
-        const ny = sa.line.ny + s * sb.line.ny;
+        const nx = sa.line.nx + s * sb.line.nx, ny = sa.line.ny + s * sb.line.ny;
         const nl = Math.hypot(nx, ny) || 1;
         pairs.push({ a: sa, b: sb, nx: nx / nl, ny: ny / nl, strength: sa.support + sb.support });
       }
     }
     if (pairs.length < 2) return null;
     pairs.sort((u, v) => v.strength - u.strength);
-    const topPairs = pairs.slice(0, 34);
+    const topPairs = pairs.slice(0, 32);
 
-    /* combine near-perpendicular pairs into candidate quadrilaterals */
-    type Candidate = { corners: CardCorners; preScore: number; paperRef: PaperStats };
-    const candidates: Candidate[] = [];
     const frame = w * h;
+    type QuadCand = { corners: CardCorners; preScore: number; paperRef: PaperStats };
+    const candidates: QuadCand[] = [];
 
     for (let i = 0; i < topPairs.length; i++) {
       const pA = topPairs[i];
       for (let j = i + 1; j < topPairs.length; j++) {
         const pB = topPairs[j];
-        /* pairs must be roughly perpendicular (angle 44°..136°) */
         if (Math.abs(pA.nx * pB.nx + pA.ny * pB.ny) > 0.72) continue;
         if (pA.a === pB.a || pA.a === pB.b || pA.b === pB.a || pA.b === pB.b) continue;
 
@@ -542,33 +1922,22 @@ export class CardDetector {
         if (twice < 0) quad.reverse();
 
         const area = Math.abs(twice) * 0.5;
-        if (area < frame * MIN_AREA_FRACTION || area > frame * MAX_AREA_FRACTION) continue;
-        let outOfBounds = false;
+        if (area < frame * MIN_AREA_FRACTION || area > frame * 0.95) continue;
+        let oob = false;
         for (const c of quad) {
-          if (c.x < -w * 0.25 || c.y < -h * 0.25 || c.x > w * 1.25 || c.y > h * 1.25) { outOfBounds = true; break; }
+          if (c.x < -w * 0.25 || c.y < -h * 0.25 || c.x > w * 1.25 || c.y > h * 1.25) { oob = true; break; }
         }
-        if (outOfBounds) continue;
+        if (oob) continue;
 
         const sl = (k: number) => Math.hypot(quad[(k + 1) % 4].x - quad[k].x, quad[(k + 1) % 4].y - quad[k].y);
         const s0 = sl(0), s1 = sl(1), s2 = sl(2), s3 = sl(3);
         if (Math.min(s0, s1, s2, s3) < minDim * 0.11) continue;
-        if (s0 / s2 > 3.0 || s2 / s0 > 3.0 || s1 / s3 > 3.0 || s3 / s1 > 3.0) continue;
+        if (s0 / s2 > 3.2 || s2 / s0 > 3.2 || s1 / s3 > 3.2 || s3 / s1 > 3.2) continue;
 
-        /* verify uniform pale paper interior */
         const paperRef = this.samplePaperInterior(quad as CardCorners);
-        if (!paperRef || paperRef.luma < 55 || paperRef.paleRatio < 0.52 || paperRef.spread > 44) continue;
+        if (!paperRef || paperRef.luma < 50 || paperRef.paleRatio < 0.50 || paperRef.spread > 52) continue;
 
-        /* verify real NMS edge coverage along all 4 sides */
-        const sideCov = this.measureQuadEdgeSupport(quad as CardCorners, loThresh);
-        if (sideCov.strongSides < 3 || sideCov.minSide < 0.22 || sideCov.mean < 0.42) continue;
-
-        const uniformity = Math.max(0, 1 - paperRef.spread / 45);
-        const brightBonus = Math.min(1, paperRef.luma / 220);
-        const cx = (quad[0].x + quad[1].x + quad[2].x + quad[3].x) / 4;
-        const cy = (quad[0].y + quad[1].y + quad[2].y + quad[3].y) / 4;
-        const centerBonus = 1 - Math.hypot((cx - px) / w, (cy - py) / h);
-        const preScore = sideCov.mean * 0.40 + paperRef.paleRatio * 0.24 + uniformity * 0.18 + brightBonus * 0.08 + centerBonus * 0.10;
-        candidates.push({ corners: quad as CardCorners, preScore, paperRef });
+        candidates.push({ corners: quad as CardCorners, preScore: pA.strength + pB.strength, paperRef });
       }
     }
 
@@ -577,308 +1946,275 @@ export class CardDetector {
 
     let best: { result: DetectionResult; score: number } | null = null;
     let tested = 0;
-    for (const cand of candidates) {
-      if (tested >= 10) break;
-      const refined = this.refineEdgesAgnostic(cand.corners, cand.paperRef, false, false);
-      if (!refined) continue;
-      const oriented = this.orient(refined.corners, focal, px, py, previous);
-      if (!oriented) continue;
-      const pose = solveCardPose(oriented, focal, px, py, lockedAspect);
-      if (!pose || pose.aspect < MIN_ASPECT || pose.aspect > MAX_ASPECT || pose.reprojError > 7.5) continue;
 
-      const lightInfo = this.samplePaperInterior(oriented);
-      if (!lightInfo || lightInfo.paleRatio < 0.5 || lightInfo.spread > 45) continue;
+    for (const cand of candidates) {
+      if (tested >= 14) break;
+      /* determine which pair of sides is the landscape long edge (aspect < 1) */
+      const basePose = solveCardPose(cand.corners, focal, px, py, null);
+      if (!basePose) continue;
+      const kLong = basePose.aspect > 1 ? 1 : 0;
+      const rawAsp = basePose.aspect > 1 ? 1 / basePose.aspect : basePose.aspect;
+      if (rawAsp < MIN_ASPECT || rawAsp > MAX_ASPECT) continue;
 
       tested++;
-      const score = this.scoreFinalCandidate(oriented, pose, refined.edgeScore, lightInfo, px, py, previous);
-      const anchors = makeLockedAnchors(oriented, refined.edgeScore);
-      const result: DetectionResult = {
-        corners: oriented,
-        anchors,
-        pose,
-        mode: "detected",
-        confidence: Math.min(1, refined.edgeScore),
-        light: { r: lightInfo.r / 255, g: lightInfo.g / 255, b: lightInfo.b / 255, luma: lightInfo.luma / 255 },
-      };
-      if (!best || score > best.score) best = { result, score };
-    }
-    return best;
-  }
+      /* test BOTH 0° and 180° landscape orientations and keep the true upright scene plane */
+      for (const offset of [kLong, kLong + 2]) {
+        const oriented: CardCorners = [
+          cand.corners[offset % 4],
+          cand.corners[(offset + 1) % 4],
+          cand.corners[(offset + 2) % 4],
+          cand.corners[(offset + 3) % 4],
+        ];
+        const Hinit = uvToScreenHomography(oriented);
+        if (!Hinit) continue;
 
-  /** Measures fraction of each side backed by real gradient edges aligned with that side's normal. */
-  private measureQuadEdgeSupport(quad: CardCorners, thresh: number): { mean: number; minSide: number; strongSides: number } {
-    const { w, h, nms, gradX, gradY } = this;
-    let sum = 0;
-    let minSide = 1;
-    let strongSides = 0;
+        const diag = Math.hypot(oriented[2].x - oriented[0].x, oriented[2].y - oriented[0].y);
+        const rad = Math.max(10, Math.min(28, Math.round(diag * 0.068)));
+        const brackets = this.refineAllBrackets(Hinit, rad, cand.paperRef.luma);
+        const qrLocal = this.refineQrLocally(Hinit, cand.paperRef.luma);
 
-    for (let s = 0; s < 4; s++) {
-      const a = quad[s], b = quad[(s + 1) % 4];
-      const len = Math.hypot(b.x - a.x, b.y - a.y);
-      const nx = -(b.y - a.y) / len, ny = (b.x - a.x) / len;
-      const steps = 16;
-      let hits = 0;
-      for (let k = 0; k < steps; k++) {
-        const t = 0.08 + (0.84 * (k + 0.5)) / steps;
-        const sx = a.x + (b.x - a.x) * t;
-        const sy = a.y + (b.y - a.y) * t;
-        let found = false;
-        for (let d = -2; d <= 2; d++) {
-          const ix = Math.round(sx + nx * d), iy = Math.round(sy + ny * d);
-          if (ix < 1 || iy < 1 || ix >= w - 1 || iy >= h - 1) continue;
-          const idx = iy * w + ix;
-          if (nms[idx] >= thresh) {
-            const gl = Math.hypot(gradX[idx], gradY[idx]) || 1;
-            if (Math.abs((gradX[idx] * nx + gradY[idx] * ny) / gl) > 0.78) {
-              found = true;
-              break;
+        /* refine quad via locked brackets + QR whenever >= 3 brackets lock */
+        let finalCorners = oriented;
+        let pose: CardPose | null = null;
+        const lockedBrackets = brackets.filter((b) => b.locked);
+
+        if (lockedBrackets.length >= 3) {
+          const corrs: Correspondence[] = [];
+          for (let i = 0; i < 4; i++) {
+            if (brackets[i].locked) {
+              const sp = CARD_DESIGN.brackets[i];
+              corrs.push({ u: sp.u, v: sp.v, x: brackets[i].x, y: brackets[i].y, weight: 1.0 });
             }
           }
+          if (qrLocal) {
+            const { u0, u1, v0, v1 } = CARD_DESIGN.qr;
+            const qUv: [number, number][] = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+            for (let i = 0; i < 4; i++) {
+              corrs.push({ u: qUv[i][0], v: qUv[i][1], x: qrLocal.corners[i].x, y: qrLocal.corners[i].y, weight: 0.45 });
+            }
+          }
+          const Href = fitHomographyFromCorrespondences(corrs);
+          const initC = Href ? projectOuterCornersFromH(Href) : oriented;
+          if (initC && isConvex(initC)) {
+            pose = solveCardPoseMultiPoint(corrs, initC, focal, px, py, aspect);
+            if (pose) {
+              const proj = projectCardCorners(pose, aspect, focal, px, py);
+              if (proj && isConvex(proj)) finalCorners = proj;
+            }
+          }
+        } else {
+          pose = solveCardPose(oriented, focal, px, py, aspect);
         }
-        if (found) hits++;
-      }
-      const cov = hits / steps;
-      sum += cov;
-      if (cov < minSide) minSide = cov;
-      if (cov >= 0.42) strongSides++;
-    }
-    return { mean: sum / 4, minSide, strongSides };
-  }
 
-  /* ---------- Stage 3: bright-patch fallback (for dark backgrounds or heavy motion blur) ---------- */
+        if (!pose || pose.reprojError > 7.5) continue;
 
-  private detectByPaperPatch(
-    focal: number,
-    px: number,
-    py: number,
-    previous: CardCorners | null,
-    lockedAspect: number | null,
-  ): { result: DetectionResult; score: number } | null {
-    const { w, h, gray, pale, patch, paper, rowMax } = this;
-    patch.fill(0);
+        const verification = this.verifyScenePlane(finalCorners, brackets, qrLocal);
+        if (!this.acceptsVerification(verification, false)) continue;
 
-    for (let y = 0; y < h; y++) {
-      const row = y * w;
-      for (let x = 0; x < w; x++) {
-        let m = 0;
-        const x1 = x + NEIGHBOURHOOD < w ? x + NEIGHBOURHOOD : w - 1;
-        for (let k = x - NEIGHBOURHOOD > 0 ? x - NEIGHBOURHOOD : 0; k <= x1; k++) {
-          if (gray[row + k] > m) m = gray[row + k];
+        const lightInfo = this.samplePaperInterior(finalCorners);
+        if (!lightInfo || lightInfo.paleRatio < 0.46) continue;
+
+        const Hproj = uvToScreenHomography(finalCorners);
+        const finalBrackets: CardAnchors = CARD_DESIGN.brackets.map((sp, i) => {
+          const b = brackets[i];
+          if (b.locked) return { x: b.x, y: b.y, confidence: b.confidence, status: "locked" as const };
+          const p = Hproj ? applyHomography(Hproj, sp.u, sp.v) : { x: b.x, y: b.y };
+          return { x: p.x, y: p.y, confidence: 0.45, status: "imagined" as const };
+        }) as CardAnchors;
+
+        const outerAnchors: CardAnchors = finalCorners.map((c, i) => ({
+          x: c.x,
+          y: c.y,
+          confidence: finalBrackets[i].confidence,
+          status: finalBrackets[i].status,
+        })) as CardAnchors;
+
+        let score = verification.total * 0.68 + (lockedBrackets.length / 4) * 0.20 + Math.max(0, 1 - pose.reprojError / 8) * 0.12;
+        if (previous) {
+          const d =
+            (Math.hypot(finalCorners[0].x - previous[0].x, finalCorners[0].y - previous[0].y) +
+              Math.hypot(finalCorners[1].x - previous[1].x, finalCorners[1].y - previous[1].y) +
+              Math.hypot(finalCorners[2].x - previous[2].x, finalCorners[2].y - previous[2].y) +
+              Math.hypot(finalCorners[3].x - previous[3].x, finalCorners[3].y - previous[3].y)) /
+            (4 * Math.hypot(w, h));
+          score += Math.max(0, 1 - d * 3.5) * 0.10;
         }
-        rowMax[row + x] = m;
+
+        const result: DetectionResult = {
+          corners: finalCorners,
+          anchors: outerAnchors,
+          pose,
+          mode: "detected",
+          confidence: Math.min(1, verification.total),
+          light: { r: lightInfo.r / 255, g: lightInfo.g / 255, b: lightInfo.b / 255, luma: lightInfo.luma / 255 },
+          fiducials: {
+            brackets: finalBrackets,
+            qrCorners: qrLocal?.corners ?? (Hproj ? projectQrFromH(Hproj) : finalCorners),
+            qrFinders: null,
+            verification,
+          },
+        };
+        if (!best || score > best.score) best = { result, score };
       }
     }
-    for (let y = 0; y < h; y++) {
-      const y0 = y - NEIGHBOURHOOD > 0 ? y - NEIGHBOURHOOD : 0;
-      const y1 = y + NEIGHBOURHOOD < h ? y + NEIGHBOURHOOD : h - 1;
-      for (let x = 0; x < w; x++) {
-        let m = 0;
-        for (let k = y0; k <= y1; k++) if (rowMax[k * w + x] > m) m = rowMax[k * w + x];
-        const i = y * w + x;
-        paper[i] = pale[i] === 1 && gray[i] >= m * PAPER_MATCH ? 1 : 0;
-      }
-    }
 
-    const seedIndices: number[] = [];
-    if (previous) {
-      const cx = (previous[0].x + previous[1].x + previous[2].x + previous[3].x) / 4;
-      const cy = (previous[0].y + previous[1].y + previous[2].y + previous[3].y) / 4;
-      const pts: Point[] = [{ x: cx, y: cy }];
-      for (const c of previous) pts.push({ x: (cx + c.x) * 0.5, y: (cy + c.y) * 0.5 });
-      for (const p of pts) {
-        const sx = Math.round(p.x), sy = Math.round(p.y);
-        if (sx >= 1 && sx < w - 1 && sy >= 1 && sy < h - 1) seedIndices.push(sy * w + sx);
-      }
-    }
-    for (const [fx, fy] of SEEDS) {
-      seedIndices.push(Math.round(fy * (h - 1)) * w + Math.round(fx * (w - 1)));
-    }
-
-    let id = 0;
-    let best: { result: DetectionResult; score: number } | null = null;
-    let checked = 0;
-
-    for (const seed of seedIndices) {
-      if (patch[seed] !== 0 || paper[seed] === 0 || gray[seed] < 55) continue;
-      if (++id > 250) break;
-      const grown = this.grow(seed, id);
-      if (!grown) continue;
-      const oriented = this.orient(grown.corners, focal, px, py, previous);
-      if (!oriented) continue;
-      const pose = solveCardPose(oriented, focal, px, py, lockedAspect);
-      if (!pose || pose.aspect < MIN_ASPECT || pose.aspect > MAX_ASPECT) continue;
-
-      const lightInfo = this.samplePaperInterior(oriented);
-      if (!lightInfo || lightInfo.paleRatio < 0.48) continue;
-
-      const score = this.scoreFinalCandidate(oriented, pose, grown.edgeScore, lightInfo, px, py, previous) * 0.92 + grown.fill * 0.08;
-      const result: DetectionResult = {
-        corners: oriented,
-        anchors: makeLockedAnchors(oriented, grown.edgeScore),
-        pose,
-        mode: "detected",
-        confidence: Math.min(1, grown.edgeScore),
-        light: { r: lightInfo.r / 255, g: lightInfo.g / 255, b: lightInfo.b / 255, luma: lightInfo.luma / 255 },
-      };
-      if (!best || score > best.score) best = { result, score };
-      if (++checked >= 4) break;
-    }
     return best;
   }
 
-  private scoreFinalCandidate(
+  /* ==========================================================================
+   * Striped-Border-Aware Outer Edge Refiner (Fallback During Heavy Blur)
+   * ========================================================================== */
+
+  private refineCardOuterEdges(
     corners: CardCorners,
-    pose: CardPose,
-    edgeScore: number,
-    light: PaperStats,
-    px: number,
-    py: number,
-    previous: CardCorners | null,
-  ): number {
-    const { w, h } = this;
+    paperRef: PaperStats,
+    allowThreeOfFour: boolean,
+  ): { corners: CardCorners; missingSide: number } | null {
     const cx = (corners[0].x + corners[1].x + corners[2].x + corners[3].x) / 4;
     const cy = (corners[0].y + corners[1].y + corners[2].y + corners[3].y) / 4;
-    const aspectFit = 1 - Math.min(1, Math.abs(pose.aspect - 0.71) / 0.3);
-    const uniformity = Math.max(0, 1 - light.spread / 45);
-    const reprojFit = Math.max(0, 1 - pose.reprojError / 8);
-    let proximity = 1 - Math.hypot((cx - px) / w, (cy - py) / h);
-    if (previous) {
-      const prevDist =
-        (Math.hypot(corners[0].x - previous[0].x, corners[0].y - previous[0].y) +
-          Math.hypot(corners[1].x - previous[1].x, corners[1].y - previous[1].y) +
-          Math.hypot(corners[2].x - previous[2].x, corners[2].y - previous[2].y) +
-          Math.hypot(corners[3].x - previous[3].x, corners[3].y - previous[3].y)) /
-        (4 * Math.hypot(w, h));
-      proximity = Math.max(0, 1 - prevDist * 3.5) * 1.4;
-    }
-    return edgeScore * 0.34 + light.paleRatio * 0.18 + uniformity * 0.14 + aspectFit * 0.12 + reprojFit * 0.08 + proximity * 0.14;
-  }
+    const lines: (Line | null)[] = [null, null, null, null];
+    const minEdge = Math.max(8, paperRef.luma * 0.05);
 
-  private grow(seed: number, id: number): { corners: CardCorners; edgeScore: number; fill: number } | null {
-    const { w, h, gray, paper, patch, stack } = this;
-    const sx = seed % w, sy = (seed - sx) / w;
-    let level = 0;
-    for (let y = Math.max(0, sy - 3); y <= Math.min(h - 1, sy + 3); y++) {
-      for (let x = Math.max(0, sx - 3); x <= Math.min(w - 1, sx + 3); x++) {
-        const v = gray[y * w + x];
-        if (v > level) level = v;
-      }
-    }
-    const floor = level * PAPER_FLOOR;
+    for (let s = 0; s < 4; s++) {
+      const a = corners[s], b = corners[(s + 1) % 4];
+      const len = Math.hypot(b.x - a.x, b.y - a.y);
+      if (len < 14) continue;
+      let nx = -(b.y - a.y) / len, ny = (b.x - a.x) / len;
+      if ((cx - a.x) * nx + (cy - a.y) * ny < 0) { nx = -nx; ny = -ny; }
 
-    let top = 0, area = 0, edge = false;
-    let minX = w, maxX = 0, minY = h, maxY = 0;
-    stack[top++] = seed;
-    patch[seed] = id;
-    while (top > 0) {
-      const i = stack[--top];
-      const x = i % w, y = (i - x) / w;
-      area++;
-      if (x < minX) minX = x;
-      if (x > maxX) maxX = x;
-      if (y < minY) minY = y;
-      if (y > maxY) maxY = y;
-      if (x === 0 || y === 0 || x === w - 1 || y === h - 1) { edge = true; continue; }
-      let j = i - 1;
-      if (patch[j] === 0 && paper[j] === 1 && gray[j] >= floor) { patch[j] = id; stack[top++] = j; }
-      j = i + 1;
-      if (patch[j] === 0 && paper[j] === 1 && gray[j] >= floor) { patch[j] = id; stack[top++] = j; }
-      j = i - w;
-      if (patch[j] === 0 && paper[j] === 1 && gray[j] >= floor) { patch[j] = id; stack[top++] = j; }
-      j = i + w;
-      if (patch[j] === 0 && paper[j] === 1 && gray[j] >= floor) { patch[j] = id; stack[top++] = j; }
-    }
-    const frame = w * h;
-    if (area < frame * MIN_AREA_FRACTION || area > frame * MAX_AREA_FRACTION) return null;
+      const isFoldCrease = s === 0; /* Top edge = fold crease (cream on both sides, no red/green border!) */
+      const samples = Math.max(14, Math.min(40, Math.round(len / 4)));
+      const radius = Math.max(8, Math.min(18, Math.round(len * 0.10)));
+      const pts: WeightedPoint[] = [];
 
-    const outline: Point[] = [];
-    for (let y = minY; y <= maxY; y++) {
-      const row = y * w;
-      for (let x = minX; x <= maxX; x++) {
-        const i = row + x;
-        if (
-          patch[i] === id &&
-          (patch[i - 1] !== id || patch[i + 1] !== id || patch[i - w] !== id || patch[i + w] !== id)
-        ) {
-          outline.push({ x, y });
+      for (let k = 0; k < samples; k++) {
+        const t = 0.08 + (0.84 * (k + 0.5)) / samples;
+        const sx = a.x + (b.x - a.x) * t;
+        const sy = a.y + (b.y - a.y) * t;
+        let bestD = 0, bestScore = 0;
+
+        for (let d = -radius; d <= radius; d++) {
+          const x = sx + nx * d, y = sy + ny * d;
+          const g = isFoldCrease
+            ? this.foldCreaseResponse(x, y, nx, ny, paperRef)
+            : this.stripedEdgeResponse(x, y, nx, ny, paperRef);
+          const prior = 1 - 0.20 * (Math.abs(d) / (radius + 1));
+          const weighted = g * prior;
+          if (weighted > bestScore) { bestScore = weighted; bestD = d; }
         }
+        if (bestScore < minEdge) continue;
+        pts.push({ x: sx + nx * bestD, y: sy + ny * bestD, w: bestScore });
       }
+      const minPts = Math.max(6, Math.floor(samples * 0.28));
+      if (pts.length < minPts) continue;
+      const fitted = fitLineRobust(pts, minPts);
+      if (fitted) lines[s] = fitted.line;
     }
-    const hull = convexHull(outline);
-    if (hull.length < 4) return null;
-    const hullArea = polygonArea(hull);
-    const fill = area / Math.max(1, hullArea);
-    if (fill < 0.72) return null;
 
-    const rough = fourSides(hull, hullArea, edge ? { w, h } : null);
-    if (!rough) return null;
-
-    const paperRef = this.samplePaperInterior(rough as CardCorners) ?? {
-      r: level, g: level, b: level, luma: level, paleRatio: 1, spread: 10,
-    };
-    const refined = this.refineEdgesAgnostic(rough as CardCorners, paperRef, false, false);
-    if (!refined) return null;
-    const { corners, edgeScore } = refined;
-
-    const found = polygonArea(corners);
-    if (found < hullArea * 0.82 || found > hullArea * (edge ? 1.9 : 1.35)) return null;
-    for (const c of corners) {
-      if (c.x < -w * 0.35 || c.y < -h * 0.35 || c.x > w * 1.35 || c.y > h * 1.35) return null;
+    let missingSide = -1, missingCount = 0;
+    for (let s = 0; s < 4; s++) {
+      if (!lines[s]) { missingSide = s; missingCount++; }
     }
-    return { corners, edgeScore, fill };
+    if (missingCount > 1 || (missingCount === 1 && !allowThreeOfFour)) return null;
+
+    if (missingCount === 1) {
+      const m = missingSide;
+      const prevLine = lines[(m + 3) % 4]!;
+      const oppLine = lines[(m + 2) % 4]!;
+      const nextLine = lines[(m + 1) % 4]!;
+      const oppAIdx = (m + 3) % 4, oppBIdx = (m + 2) % 4;
+      const lockedOppA = intersect(oppLine, prevLine);
+      const lockedOppB = intersect(nextLine, oppLine);
+      if (!lockedOppA || !lockedOppB) return null;
+
+      const prevOppLen = Math.hypot(corners[oppBIdx].x - corners[oppAIdx].x, corners[oppBIdx].y - corners[oppAIdx].y) || 1;
+      const zoom = Math.hypot(lockedOppB.x - lockedOppA.x, lockedOppB.y - lockedOppA.y) / prevOppLen;
+      const stepAlong = (origin: Point, fromP: Point, toP: Point, line: Line): Point => {
+        const dist = Math.hypot(toP.x - fromP.x, toP.y - fromP.y) * zoom;
+        let tx = -line.ny, ty = line.nx;
+        if (tx * (toP.x - fromP.x) + ty * (toP.y - fromP.y) < 0) { tx = -tx; ty = -ty; }
+        return { x: origin.x + tx * dist, y: origin.y + ty * dist };
+      };
+      const cA = stepAlong(lockedOppA, corners[oppAIdx], corners[m], prevLine);
+      const cB = stepAlong(lockedOppB, corners[oppBIdx], corners[(m + 1) % 4], nextLine);
+      lines[m] = fitLine([cA, cB]);
+    }
+
+    const out: Point[] = [];
+    for (let s = 0; s < 4; s++) {
+      const p = intersect(lines[(s + 3) % 4]!, lines[s]!);
+      if (!p) return null;
+      out.push(p);
+    }
+    if (!isConvex(out)) return null;
+    return { corners: out as CardCorners, missingSide };
   }
 
-  private orient(
-    clockwise: Point[],
-    focal: number,
-    px: number,
-    py: number,
-    previous: CardCorners | null,
-  ): CardCorners | null {
-    const turned = (k: number): CardCorners => [
-      clockwise[k % 4],
-      clockwise[(k + 1) % 4],
-      clockwise[(k + 2) % 4],
-      clockwise[(k + 3) % 4],
-    ];
-    if (previous) {
-      let best: CardCorners = turned(0);
-      let bestCost = Infinity;
-      for (let k = 0; k < 4; k++) {
-        const c = turned(k);
-        let cost = 0;
-        for (let i = 0; i < 4; i++) cost += Math.hypot(c[i].x - previous[i].x, c[i].y - previous[i].y);
-        if (cost < bestCost) { bestCost = cost; best = c; }
-      }
-      return best;
+  /** Edge response for Left/Right/Bottom outer edges: allows red/green candy-cane border right inside! */
+  private stripedEdgeResponse(x: number, y: number, nx: number, ny: number, paperRef: PaperStats): number {
+    const { w, h, rgba, gray } = this;
+    const inX = x + nx * 2, inY = y + ny * 2;
+    const deepX = x + nx * 9, deepY = y + ny * 9;
+    const outX = x - nx * 2.5, outY = y - ny * 2.5;
+    if (
+      inX < 1 || inY < 1 || inX >= w - 2 || inY >= h - 2 ||
+      outX < 1 || outY < 1 || outX >= w - 2 || outY >= h - 2 ||
+      deepX < 1 || deepY < 1 || deepX >= w - 2 || deepY >= h - 2
+    ) {
+      return 0;
     }
-    const first = solveCardPose(turned(0), focal, px, py, null);
-    if (!first) return null;
-    const k = first.aspect > 1 ? 1 : 0;
-    const a = turned(k), b = turned(k + 2);
-    return a[0].y + a[1].y <= b[0].y + b[1].y ? a : b;
+    /* deeper inside the border (~9px) should be cream paper */
+    const deepIdx = (deepY | 0) * w + (deepX | 0);
+    if (gray[deepIdx] < paperRef.luma * 0.45) return 0;
+
+    const inIdx = (inY | 0) * w + (inX | 0);
+    const outIdx = (outY | 0) * w + (outX | 0);
+    const inP = inIdx * 4, outP = outIdx * 4;
+    const lDiff = Math.abs(gray[inIdx] - gray[outIdx]);
+    const cDiff = (Math.abs(rgba[inP] - rgba[outP]) + Math.abs(rgba[inP + 1] - rgba[outP + 1]) + Math.abs(rgba[inP + 2] - rgba[outP + 2])) / 3;
+    return lDiff * 0.7 + cDiff * 0.65;
   }
 
-  /* ---------- 4-Corner Anchor Patch Templates (ZNCC) ---------- */
-
-  private captureAnchorTemplates(corners: CardCorners, reset: boolean) {
+  /** Edge response for the Top fold crease (shadow valley or shading step between flat and upright halves). */
+  private foldCreaseResponse(x: number, y: number, nx: number, ny: number, paperRef: PaperStats): number {
     const { w, h } = this;
-    for (let i = 0; i < 4; i++) {
-      const cx = Math.round(corners[i].x), cy = Math.round(corners[i].y);
-      if (cx < PATCH_RAD + 1 || cy < PATCH_RAD + 1 || cx >= w - PATCH_RAD - 1 || cy >= h - PATCH_RAD - 1) {
-        if (reset) this.anchorTemplates[i] = null;
+    if (x < 4 || y < 4 || x >= w - 4 || y >= h - 4) return 0;
+    const c = this.sampleGray(x, y);
+    const pIn = this.sampleGray(x + nx * 3, y + ny * 3);
+    const pOut = this.sampleGray(x - nx * 3, y - ny * 3);
+    if (pIn < paperRef.luma * 0.45) return 0;
+    const valley = Math.min(pIn, pOut) - c;
+    const step = Math.abs(pIn - pOut);
+    return Math.max(valley > 4 ? valley * 2.1 : 0, step > 10 ? step * 0.9 : 0);
+  }
+
+  /* ==========================================================================
+   * 5 Interior Fiducial ZNCC Patch Templates (4 L-Brackets + QR Center)
+   * ========================================================================== */
+
+  private captureFiducialTemplates(corners: CardCorners, reset: boolean) {
+    const H = uvToScreenHomography(corners);
+    if (!H) return;
+    const uvs: [number, number][] = [
+      ...CARD_DESIGN.brackets.map((b) => [b.u, b.v] as [number, number]),
+      [CARD_DESIGN.qr.centerU, CARD_DESIGN.qr.centerV],
+    ];
+    for (let i = 0; i < 5; i++) {
+      const pt = applyHomography(H, uvs[i][0], uvs[i][1]);
+      const cx = Math.round(pt.x), cy = Math.round(pt.y);
+      if (cx < PATCH_RAD + 1 || cy < PATCH_RAD + 1 || cx >= this.w - PATCH_RAD - 1 || cy >= this.h - PATCH_RAD - 1) {
+        if (reset) this.fiducialTemplates[i] = null;
         continue;
       }
       const patch = this.extractNormalizedPatch(cx, cy);
       if (!patch) continue;
-      const existing = this.anchorTemplates[i];
+      const existing = this.fiducialTemplates[i];
       if (reset || !existing) {
-        this.anchorTemplates[i] = patch;
+        this.fiducialTemplates[i] = patch;
       } else {
-        /* blend slowly so anchor templates stay fresh under gradual tilt/lighting changes */
         let norm2 = 0;
         for (let k = 0; k < PATCH_SIZE; k++) {
-          existing[k] = existing[k] * 0.78 + patch[k] * 0.22;
+          existing[k] = existing[k] * 0.82 + patch[k] * 0.18;
           norm2 += existing[k] * existing[k];
         }
         const inv = norm2 > 1e-6 ? 1 / Math.sqrt(norm2) : 0;
@@ -890,8 +2226,7 @@ export class CardDetector {
   private extractNormalizedPatch(cx: number, cy: number): Float32Array | null {
     const { w, gray } = this;
     const buf = new Float32Array(PATCH_SIZE);
-    let mean = 0;
-    let idx = 0;
+    let mean = 0, idx = 0;
     for (let dy = -PATCH_RAD; dy <= PATCH_RAD; dy++) {
       const row = (cy + dy) * w;
       for (let dx = -PATCH_RAD; dx <= PATCH_RAD; dx++) {
@@ -906,17 +2241,13 @@ export class CardDetector {
       buf[k] -= mean;
       varSum += buf[k] * buf[k];
     }
-    if (varSum < 160) return null; /* flat patch with no corner contrast */
+    if (varSum < 140) return null;
     const inv = 1 / Math.sqrt(varSum);
     for (let k = 0; k < PATCH_SIZE; k++) buf[k] *= inv;
     return buf;
   }
 
-  private matchCornerTemplate(
-    center: Point,
-    tmpl: Float32Array,
-    radius: number,
-  ): { pt: Point; score: number } | null {
+  private matchTemplate(center: Point, tmpl: Float32Array, radius: number): { pt: Point; score: number } | null {
     const { w, h, gray } = this;
     const bx = Math.round(center.x), by = Math.round(center.y);
     if (bx < PATCH_RAD + radius || by < PATCH_RAD + radius || bx >= w - PATCH_RAD - radius || by >= h - PATCH_RAD - radius) {
@@ -935,11 +2266,10 @@ export class CardDetector {
         }
       }
       const varSum = sum2 - (sum * sum) / PATCH_SIZE;
-      if (varSum < 140) return -1;
+      if (varSum < 120) return -1;
       return dot / Math.sqrt(varSum);
     };
 
-    /* coarse 2px grid then fine ±1px refinement */
     let bestX = bx, bestY = by, bestScore = -1;
     for (let dy = -radius; dy <= radius; dy += 2) {
       for (let dx = -radius; dx <= radius; dx += 2) {
@@ -957,18 +2287,21 @@ export class CardDetector {
     return { pt: { x: bestX, y: bestY }, score: bestScore };
   }
 
-  /* ---------- Interior paper sampling ---------- */
+  /* ==========================================================================
+   * Interior Paper Sampling & Low-Level Pixel Helpers
+   * ========================================================================== */
 
   private samplePaperInterior(corners: CardCorners): PaperStats | null {
     const { w, h, rgba, gray, pale } = this;
     const samples: { r: number; g: number; b: number; luma: number }[] = [];
-    let paleHits = 0;
-    let total = 0;
+    let paleHits = 0, total = 0;
 
     for (let gy = 0; gy < 5; gy++) {
-      const v = 0.16 + gy * 0.17;
+      const v = 0.14 + gy * 0.18;
       for (let gx = 0; gx < 5; gx++) {
-        const u = 0.16 + gx * 0.17;
+        const u = 0.14 + gx * 0.18;
+        /* skip central QR zone when estimating ambient cream paper color */
+        if (u > 0.42 && u < 0.58 && v > 0.36 && v < 0.64) continue;
         const topX = corners[0].x + (corners[1].x - corners[0].x) * u;
         const topY = corners[0].y + (corners[1].y - corners[0].y) * u;
         const botX = corners[3].x + (corners[2].x - corners[3].x) * u;
@@ -985,229 +2318,25 @@ export class CardDetector {
     }
     if (total < 6 || samples.length < 6) return null;
     samples.sort((a, b) => a.luma - b.luma);
-    const lo = Math.floor(samples.length * 0.5);
+    const lo = Math.floor(samples.length * 0.45);
     const hi = Math.max(lo + 1, Math.floor(samples.length * 0.92));
     let sr = 0, sg = 0, sb = 0, sl = 0;
     for (let i = lo; i < hi; i++) {
-      sr += samples[i].r;
-      sg += samples[i].g;
-      sb += samples[i].b;
-      sl += samples[i].luma;
+      sr += samples[i].r; sg += samples[i].g; sb += samples[i].b; sl += samples[i].luma;
     }
     const count = hi - lo;
-    const meanL = sl / count;
-    /* spread of interior samples (low for clean paper, high for patterned cloth or cluttered scenes) */
-    const spread = samples[hi - 1].luma - samples[Math.floor(samples.length * 0.22)].luma;
-    return {
-      r: sr / count,
-      g: sg / count,
-      b: sb / count,
-      luma: meanL,
-      paleRatio: paleHits / total,
-      spread,
-    };
+    const spread = samples[hi - 1].luma - samples[Math.floor(samples.length * 0.20)].luma;
+    return { r: sr / count, g: sg / count, b: sb / count, luma: sl / count, paleRatio: paleHits / total, spread };
   }
 
-  /* ---------- Bidirectional background-agnostic edge refiner + 3-of-4 reconstruction ---------- */
-
-  private refineEdgesAgnostic(
-    corners: CardCorners,
-    paperRef: PaperStats,
-    wideSearch: boolean,
-    allowThreeOfFour: boolean,
-  ): { corners: CardCorners; anchors: CardAnchors; edgeScore: number; missingSide: number } | null {
-    const cx = (corners[0].x + corners[1].x + corners[2].x + corners[3].x) / 4;
-    const cy = (corners[0].y + corners[1].y + corners[2].y + corners[3].y) / 4;
-    const lines: (Line | null)[] = [null, null, null, null];
-    const sideScores = [0, 0, 0, 0];
-
-    const minEdge = Math.max(7.5, paperRef.luma * 0.045);
-    const paperMinLuma = paperRef.luma * 0.46;
-
-    for (let s = 0; s < 4; s++) {
-      const a = corners[s], b = corners[(s + 1) % 4];
-      const len = Math.hypot(b.x - a.x, b.y - a.y);
-      if (len < 12) continue;
-
-      let nx = -(b.y - a.y) / len, ny = (b.x - a.x) / len;
-      if ((cx - a.x) * nx + (cy - a.y) * ny < 0) { nx = -nx; ny = -ny; }
-
-      const samples = Math.max(16, Math.min(54, Math.round(len / 3.2)));
-      const radius = wideSearch ? Math.max(10, Math.min(22, Math.round(len * 0.13))) : 7;
-      const pts: WeightedPoint[] = [];
-
-      for (let k = 0; k < samples; k++) {
-        const t = 0.06 + (0.88 * (k + 0.5)) / samples;
-        const px = a.x + (b.x - a.x) * t;
-        const py = a.y + (b.y - a.y) * t;
-
-        let bestD = 0;
-        let bestScore = 0;
-        let prevG = 0;
-        let bestPrevG = 0;
-        let bestNextG = 0;
-        let captureNext = false;
-
-        for (let d = -radius; d <= radius; d++) {
-          const g = this.edgeResponseAgnostic(px + nx * d, py + ny * d, nx, ny, paperRef, paperMinLuma);
-          if (captureNext) { bestNextG = g; captureNext = false; }
-          const prior = wideSearch ? 1 - 0.22 * (Math.abs(d) / (radius + 1)) : 1 - 0.12 * (Math.abs(d) / (radius + 1));
-          const weighted = g * prior;
-          if (weighted > bestScore) {
-            bestScore = weighted;
-            bestD = d;
-            bestPrevG = prevG;
-            bestNextG = g;
-            captureNext = true;
-          }
-          prevG = g;
-        }
-
-        if (bestScore < minEdge) continue;
-
-        const gCenter = this.edgeResponseAgnostic(px + nx * bestD, py + ny * bestD, nx, ny, paperRef, paperMinLuma);
-        const denom = bestPrevG - 2 * gCenter + bestNextG;
-        let offset = 0;
-        if (denom < -1e-3) offset = Math.max(-0.5, Math.min(0.5, (0.5 * (bestPrevG - bestNextG)) / denom));
-        pts.push({ x: px + nx * (bestD + offset), y: py + ny * (bestD + offset), w: bestScore });
-      }
-
-      const minPts = Math.max(6, Math.floor(samples * (wideSearch ? 0.26 : 0.30)));
-      if (pts.length < minPts) continue;
-      const fitted = fitLineRobust(pts, minPts);
-      if (!fitted) continue;
-      lines[s] = fitted.line;
-      sideScores[s] = fitted.inlierRatio;
-    }
-
-    let missingSide = -1;
-    let missingCount = 0;
-    for (let s = 0; s < 4; s++) {
-      if (!lines[s]) { missingSide = s; missingCount++; }
-    }
-    if (missingCount > 1 || (missingCount === 1 && !allowThreeOfFour)) return null;
-
-    /* 3-of-4 reconstruction: imagine the missing side from the 2 locked opposite corners + 2 adjacent rays */
-    if (missingCount === 1) {
-      const m = missingSide;
-      const prevLine = lines[(m + 3) % 4]!;
-      const oppLine = lines[(m + 2) % 4]!;
-      const nextLine = lines[(m + 1) % 4]!;
-      const oppAIdx = (m + 3) % 4;
-      const oppBIdx = (m + 2) % 4;
-      const lockedOppA = intersect(oppLine, prevLine);
-      const lockedOppB = intersect(nextLine, oppLine);
-      if (!lockedOppA || !lockedOppB) return null;
-
-      const prevOppLen = Math.hypot(corners[oppBIdx].x - corners[oppAIdx].x, corners[oppBIdx].y - corners[oppAIdx].y) || 1;
-      const newOppLen = Math.hypot(lockedOppB.x - lockedOppA.x, lockedOppB.y - lockedOppA.y);
-      const zoom = newOppLen / prevOppLen;
-
-      const stepAlong = (origin: Point, fromPrev: Point, toPrev: Point, line: Line): Point => {
-        const dist = Math.hypot(toPrev.x - fromPrev.x, toPrev.y - fromPrev.y) * zoom;
-        /* unit tangent along `line` oriented from fromPrev toward toPrev */
-        let tx = -line.ny, ty = line.nx;
-        if (tx * (toPrev.x - fromPrev.x) + ty * (toPrev.y - fromPrev.y) < 0) { tx = -tx; ty = -ty; }
-        return { x: origin.x + tx * dist, y: origin.y + ty * dist };
-      };
-
-      const cA = stepAlong(lockedOppA, corners[oppAIdx], corners[m], prevLine);
-      const cB = stepAlong(lockedOppB, corners[oppBIdx], corners[(m + 1) % 4], nextLine);
-      lines[m] = fitLine([cA, cB]);
-      sideScores[m] = 0.55;
-    }
-
-    const out: Point[] = [];
-    for (let s = 0; s < 4; s++) {
-      const p = intersect(lines[(s + 3) % 4]!, lines[s]!);
-      if (!p) return null;
-      out.push(p);
-    }
-    if (!isConvex(out)) return null;
-
-    let twice = 0;
-    for (let i = 0; i < 4; i++) twice += out[i].x * out[(i + 1) % 4].y - out[(i + 1) % 4].x * out[i].y;
-    if (twice < 0) out.reverse();
-
-    const sideLen = (i: number) => Math.hypot(out[(i + 1) % 4].x - out[i].x, out[(i + 1) % 4].y - out[i].y);
-    if (
-      sideLen(0) / sideLen(2) > 3.2 ||
-      sideLen(2) / sideLen(0) > 3.2 ||
-      sideLen(1) / sideLen(3) > 3.2 ||
-      sideLen(3) / sideLen(1) > 3.2
-    ) {
-      return null;
-    }
-
-    const anchors = out.map((pt, i) => {
-      const imagined = missingSide !== -1 && (i === missingSide || i === (missingSide + 1) % 4);
-      const conf = (sideScores[(i + 3) % 4] + sideScores[i]) * 0.5;
-      return { x: pt.x, y: pt.y, confidence: conf, status: imagined ? "imagined" : "locked" } as CornerAnchor;
-    }) as CardAnchors;
-
-    const edgeScore = (sideScores[0] + sideScores[1] + sideScores[2] + sideScores[3]) * 0.25;
-    return { corners: out as CardCorners, anchors, edgeScore, missingSide };
-  }
-
-  /**
-   * Background-agnostic edge response along inward normal (nx, ny).
-   * Requires (+3*n) to match the card's paper colour, then scores the strongest of:
-   * 1. Bidirectional luminance step (works on BOTH darker and brighter backgrounds!)
-   * 2. Colour/chroma transition (works on wood, beige, skin, and pastel tables of equal brightness!)
-   * 3. Hairline contact-shadow crease valley at d = 0 (works on pure white-on-white surfaces!)
-   */
-  private edgeResponseAgnostic(
-    x: number,
-    y: number,
-    nx: number,
-    ny: number,
-    paperRef: PaperStats,
-    paperMinLuma: number,
-  ): number {
-    const ix = x + nx * 3, iy = y + ny * 3;
-    const ox = x - nx * 3, oy = y - ny * 3;
-    const { w, h, rgba, gray } = this;
-    if (ix < 1 || iy < 1 || ix >= w - 2 || iy >= h - 2 || ox < 1 || oy < 1 || ox >= w - 2 || oy >= h - 2) return 0;
-
-    /* interior point (+3*n) must look like the card's white paper */
-    const inIdx = (iy | 0) * w + (ix | 0);
-    const inLuma = gray[inIdx];
-    if (inLuma < paperMinLuma) return 0;
-
-    const inP = inIdx * 4;
-    const ir = rgba[inP], ig = rgba[inP + 1], ib = rgba[inP + 2];
-    const paperErr = (Math.abs(ir - paperRef.r) + Math.abs(ig - paperRef.g) + Math.abs(ib - paperRef.b)) / 3;
-    if (paperErr > 60) return 0;
-    const paperWeight = 1 - paperErr / 92;
-
-    const outIdx = (oy | 0) * w + (ox | 0);
-    const outLuma = gray[outIdx];
-    const outP = outIdx * 4;
-    const or = rgba[outP], og = rgba[outP + 1], ob = rgba[outP + 2];
-
-    /* 1 & 2. Bidirectional luminance + colour step (tight ±1px peak localization) */
-    const macroLuma = Math.abs(inLuma - outLuma);
-    const macroColor = (Math.abs(ir - or) + Math.abs(ig - og) + Math.abs(ib - ob)) / 3;
-    const localIn = this.sampleGray(x + nx, y + ny);
-    const localOut = this.sampleGray(x - nx, y - ny);
-    const localLuma = Math.abs(localIn - localOut);
-    const localColor = this.sampleColorDiff(x + nx, y + ny, x - nx, y - ny);
-
-    const stepSignal =
-      (localLuma * 0.72 + macroLuma * 0.28) * 0.92 +
-      (localColor * 0.65 + macroColor * 0.35) * 0.68;
-
-    /* 3. White-on-white hairline edge crease / contact shadow valley right at (x, y) */
-    const centerLuma = this.sampleGray(x, y);
-    const nearIn = this.sampleGray(x + nx * 2.5, y + ny * 2.5);
-    const nearOut = this.sampleGray(x - nx * 2.5, y - ny * 2.5);
-    const valley = Math.min(nearIn, nearOut) - centerLuma;
-    const valleySignal = valley > 4.5 ? valley * 1.85 : 0;
-
-    /* reject faint ripples inside flat paper (must have genuine contrast OR a sharp edge valley) */
-    if (macroLuma < 10 && macroColor < 11 && valley < 5.5) return 0;
-
-    return Math.max(stepSignal, valleySignal) * paperWeight;
+  private boxMean(x0: number, y0: number, x1: number, y1: number): number {
+    const stride = this.w + 1;
+    const s =
+      this.integral[(y1 + 1) * stride + (x1 + 1)] -
+      this.integral[y0 * stride + (x1 + 1)] -
+      this.integral[(y1 + 1) * stride + x0] +
+      this.integral[y0 * stride + x0];
+    return s / ((x1 - x0 + 1) * (y1 - y0 + 1));
   }
 
   private sampleGray(x: number, y: number): number {
@@ -1216,32 +2345,140 @@ export class CardDetector {
     const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, i = y0 * w + x0;
     return (gray[i] * (1 - fx) + gray[i + 1] * fx) * (1 - fy) + (gray[i + w] * (1 - fx) + gray[i + w + 1] * fx) * fy;
   }
-
-  private sampleColorDiff(ax: number, ay: number, bx: number, by: number): number {
-    const { w, h, rgba } = this;
-    if (ax < 0 || ay < 0 || ax >= w - 1 || ay >= h - 1 || bx < 0 || by < 0 || bx >= w - 1 || by >= h - 1) return 0;
-    const pa = ((ay | 0) * w + (ax | 0)) * 4;
-    const pb = ((by | 0) * w + (bx | 0)) * 4;
-    return (Math.abs(rgba[pa] - rgba[pb]) + Math.abs(rgba[pa + 1] - rgba[pb + 1]) + Math.abs(rgba[pa + 2] - rgba[pb + 2])) / 3;
-  }
 }
 
-/* ---------- line segment building & collinear merging ---------- */
+/* ==========================================================================
+ * QR Ratio & Homography Helpers
+ * ========================================================================== */
 
-type PaperStats = { r: number; g: number; b: number; luma: number; paleRatio: number; spread: number };
-type Line = { nx: number; ny: number; d: number };
-type WeightedPoint = { x: number; y: number; w: number };
-type Segment = {
-  line: Line;
-  mx: number;
-  my: number;
-  tMin: number;
-  tMax: number;
-  len: number;
-  support: number;
-  rms: number;
-  pts: WeightedPoint[];
-};
+/** True for saturated red stripes/stamp or forest-green stripes; false for neutral/warm-lit black & grey ink. */
+function isRedOrGreenInk(c1: number, c2: number): boolean {
+  return (c1 > 26 && c1 - c2 > 20) || (c1 < -10 && c2 < -10);
+}
+
+function checkFinderRatio(c: number[]): boolean {
+  const total = c[0] + c[1] + c[2] + c[3] + c[4];
+  if (total < 6 || total > 120) return false;
+  const mod = total / 7;
+  const maxVar = Math.max(0.85, mod * 0.62);
+  return (
+    Math.abs(c[0] - mod) <= maxVar &&
+    Math.abs(c[1] - mod) <= maxVar &&
+    Math.abs(c[2] - 3 * mod) <= maxVar * 2.3 &&
+    Math.abs(c[3] - mod) <= maxVar &&
+    Math.abs(c[4] - mod) <= maxVar
+  );
+}
+
+/** Homography mapping normalized card coordinates (u, v) in [0, 1]^2 -> screen (x, y). */
+function uvToScreenHomography(corners: CardCorners): number[] | null {
+  return fitHomographyFromCorrespondences([
+    { u: 0, v: 0, x: corners[0].x, y: corners[0].y, weight: 1 },
+    { u: 1, v: 0, x: corners[1].x, y: corners[1].y, weight: 1 },
+    { u: 1, v: 1, x: corners[2].x, y: corners[2].y, weight: 1 },
+    { u: 0, v: 1, x: corners[3].x, y: corners[3].y, weight: 1 },
+  ]);
+}
+
+function applyHomography(H: number[], u: number, v: number): Point {
+  const w = H[6] * u + H[7] * v + H[8];
+  const inv = Math.abs(w) > 1e-9 ? 1 / w : 1;
+  return { x: (H[0] * u + H[1] * v + H[2]) * inv, y: (H[3] * u + H[4] * v + H[5]) * inv };
+}
+
+function projectOuterCornersFromH(H: number[]): CardCorners | null {
+  const pts: CardCorners = [
+    applyHomography(H, 0, 0),
+    applyHomography(H, 1, 0),
+    applyHomography(H, 1, 1),
+    applyHomography(H, 0, 1),
+  ];
+  for (const p of pts) if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return null;
+  return pts;
+}
+
+function projectQrFromH(H: number[]): CardCorners {
+  const { u0, u1, v0, v1 } = CARD_DESIGN.qr;
+  return [
+    applyHomography(H, u0, v0),
+    applyHomography(H, u1, v0),
+    applyHomography(H, u1, v1),
+    applyHomography(H, u0, v1),
+  ];
+}
+
+/**
+ * Builds a noise-resistant AFFINE mapping (h6=0, h7=0) from normalized card (u, v) to screen (x, y)
+ * directly from the QR code's 4 corners [TL, TR, BR, BL].
+ */
+function affineFromQrCorners(qr: CardCorners): number[] {
+  const cx = (qr[0].x + qr[1].x + qr[2].x + qr[3].x) * 0.25;
+  const cy = (qr[0].y + qr[1].y + qr[2].y + qr[3].y) * 0.25;
+  /* mean horizontal and vertical edge vectors of the QR box */
+  const ux = ((qr[1].x - qr[0].x) + (qr[2].x - qr[3].x)) * 0.5 / CARD_DESIGN.qr.widthU;
+  const uy = ((qr[1].y - qr[0].y) + (qr[2].y - qr[3].y)) * 0.5 / CARD_DESIGN.qr.widthU;
+  const vx = ((qr[3].x - qr[0].x) + (qr[2].x - qr[1].x)) * 0.5 / CARD_DESIGN.qr.heightV;
+  const vy = ((qr[3].y - qr[0].y) + (qr[2].y - qr[1].y)) * 0.5 / CARD_DESIGN.qr.heightV;
+  const ox = cx - ux * CARD_DESIGN.qr.centerU - vx * CARD_DESIGN.qr.centerV;
+  const oy = cy - uy * CARD_DESIGN.qr.centerU - vy * CARD_DESIGN.qr.centerV;
+  return [ux, vx, ox, uy, vy, oy, 0, 0, 1];
+}
+
+/**
+ * Weighted Direct Linear Transform (normal equations with h8 = 1) for 4+ (u, v) -> (x, y) correspondences.
+ * Uses centered coordinates internally for numerical stability.
+ */
+function fitHomographyFromCorrespondences(corrs: Correspondence[]): number[] | null {
+  if (corrs.length < 4) return null;
+  if (corrs.length === 4) {
+    /* exact 8x8 solve */
+    const m: number[][] = [];
+    for (let i = 0; i < 4; i++) {
+      const { u, v, x, y } = corrs[i];
+      m.push([u, v, 1, 0, 0, 0, -u * x, -v * x, x]);
+      m.push([0, 0, 0, u, v, 1, -u * y, -v * y, y]);
+    }
+    const h = solveLinear8(m);
+    return h ? [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1] : null;
+  }
+
+  /* over-determined weighted least-squares (A^T W A) h = A^T W b */
+  const ata = Array.from({ length: 8 }, () => new Array<number>(9).fill(0));
+  for (const { u, v, x, y, weight } of corrs) {
+    const w = weight > 0 ? weight : 1;
+    const r1 = [u, v, 1, 0, 0, 0, -u * x, -v * x];
+    const r2 = [0, 0, 0, u, v, 1, -u * y, -v * y];
+    for (let a = 0; a < 8; a++) {
+      ata[a][8] += w * (r1[a] * x + r2[a] * y);
+      for (let b = 0; b < 8; b++) {
+        ata[a][b] += w * (r1[a] * r1[b] + r2[a] * r2[b]);
+      }
+    }
+  }
+  const h = solveLinear8(ata);
+  return h ? [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1] : null;
+}
+
+function solveLinear8(m: number[][]): number[] | null {
+  for (let col = 0; col < 8; col++) {
+    let pivot = col;
+    for (let r = col + 1; r < 8; r++) {
+      if (Math.abs(m[r][col]) > Math.abs(m[pivot][col])) pivot = r;
+    }
+    if (Math.abs(m[pivot][col]) < 1e-10) return null;
+    [m[col], m[pivot]] = [m[pivot], m[col]];
+    for (let r = 0; r < 8; r++) {
+      if (r === col) continue;
+      const k = m[r][col] / m[col][col];
+      for (let j = col; j < 9; j++) m[r][j] -= k * m[col][j];
+    }
+  }
+  return m.map((row, i) => row[8] / row[i]);
+}
+
+/* ==========================================================================
+ * Line Fitting & Polygon Geometry
+ * ========================================================================== */
 
 function buildSegment(pts: WeightedPoint[]): Segment | null {
   const line = fitLineWeighted(pts);
@@ -1265,7 +2502,6 @@ function buildSegment(pts: WeightedPoint[]): Segment | null {
     tMin,
     tMax,
     len,
-    /* weight length by edge strength so crisp card edges outrank faint wood-grain or texture ripples */
     support: pts.length * (0.4 + Math.min(2.2, meanMag * 0.04)),
     rms: Math.sqrt(err2 / pts.length),
     pts,
@@ -1289,12 +2525,11 @@ function mergeSegments(raw: Segment[], maxGap: number): Segment[] {
         if (used[j]) continue;
         const other = sorted[j];
         const dot = cur.line.nx * other.line.nx + cur.line.ny * other.line.ny;
-        if (Math.abs(dot) < 0.98) continue; /* within ~11° */
+        if (Math.abs(dot) < 0.98) continue;
         const perpA = Math.abs(cur.line.nx * other.mx + cur.line.ny * other.my - cur.line.d);
         const perpB = Math.abs(other.line.nx * cur.mx + other.line.ny * cur.my - other.line.d);
         if (perpA > 4.2 || perpB > 4.2) continue;
 
-        /* check along-line gap */
         const tx = -cur.line.ny, ty = cur.line.nx;
         let oMin = Infinity, oMax = -Infinity;
         for (const p of other.pts) {
@@ -1319,17 +2554,6 @@ function mergeSegments(raw: Segment[], maxGap: number): Segment[] {
   return merged;
 }
 
-function makeLockedAnchors(corners: CardCorners, confidence: number): CardAnchors {
-  return [
-    { x: corners[0].x, y: corners[0].y, confidence, status: "locked" },
-    { x: corners[1].x, y: corners[1].y, confidence, status: "locked" },
-    { x: corners[2].x, y: corners[2].y, confidence, status: "locked" },
-    { x: corners[3].x, y: corners[3].y, confidence, status: "locked" },
-  ];
-}
-
-/* ---------- robust line fitting (deterministic RANSAC + weighted PCA) ---------- */
-
 function fitLineRobust(pts: WeightedPoint[], minInliers: number): { line: Line; inlierRatio: number } | null {
   const n = pts.length;
   if (n < 2) return null;
@@ -1344,7 +2568,7 @@ function fitLineRobust(pts: WeightedPoint[], minInliers: number): { line: Line; 
       const a = pts[i], b = pts[j];
       const dx = b.x - a.x, dy = b.y - a.y;
       const len = Math.hypot(dx, dy);
-      if (len < 6) continue;
+      if (len < 4) continue;
       const nx = -dy / len, ny = dx / len;
       const d = nx * a.x + ny * a.y;
       let score = 0;
@@ -1404,27 +2628,6 @@ function intersect(a: Line, b: Line): Point | null {
   return { x: (a.d * b.ny - a.ny * b.d) / det, y: (a.nx * b.d - a.d * b.nx) / det };
 }
 
-/* ---------- polygon geometry helpers ---------- */
-
-function convexHull(points: Point[]): Point[] {
-  const pts = points.slice().sort((a, b) => a.x - b.x || a.y - b.y);
-  const cross2 = (o: Point, a: Point, b: Point) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
-  const lower: Point[] = [];
-  for (const p of pts) {
-    while (lower.length >= 2 && cross2(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
-    lower.push(p);
-  }
-  const upper: Point[] = [];
-  for (let i = pts.length - 1; i >= 0; i--) {
-    const p = pts[i];
-    while (upper.length >= 2 && cross2(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
-    upper.push(p);
-  }
-  lower.pop();
-  upper.pop();
-  return lower.concat(upper);
-}
-
 function polygonArea(poly: Point[]): number {
   let a = 0;
   for (let i = 0; i < poly.length; i++) {
@@ -1446,51 +2649,62 @@ function isConvex(poly: Point[]): boolean {
   return true;
 }
 
-function fourSides(hull: Point[], hullArea: number, frame: { w: number; h: number } | null): Point[] | null {
-  const poly = hull.slice();
-  const tri = (i: number) => {
-    const a = poly[(i + poly.length - 1) % poly.length], b = poly[i], c = poly[(i + 1) % poly.length];
-    return Math.abs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)) / 2;
-  };
-  while (poly.length > 4) {
-    let least = 0, leastArea = Infinity;
-    for (let i = 0; i < poly.length; i++) {
-      const a = tri(i);
-      if (a < leastArea) { leastArea = a; least = i; }
-    }
-    if (leastArea > hullArea * 0.004) break;
-    poly.splice(least, 1);
+/** Monotone chain convex hull -> minimum-area oriented bounding rectangle (clockwise in screen-Y-down). */
+function fitMinAreaRect(points: Point[]): CardCorners | null {
+  if (points.length < 4) return null;
+  const pts = points.slice().sort((a, b) => a.x - b.x || a.y - b.y);
+  const cross2 = (o: Point, a: Point, b: Point) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const lower: Point[] = [];
+  for (const p of pts) {
+    while (lower.length >= 2 && cross2(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+    lower.push(p);
   }
-  if (poly.length < 4 || poly.length > 10) return null;
+  const upper: Point[] = [];
+  for (let i = pts.length - 1; i >= 0; i--) {
+    const p = pts[i];
+    while (upper.length >= 2 && cross2(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  const hull = lower.concat(upper);
+  if (hull.length < 3) return null;
 
-  const onBorder = (p: Point, q: Point) =>
-    frame !== null &&
-    ((p.x < 2 && q.x < 2) || (p.y < 2 && q.y < 2) || (p.x > frame.w - 3 && q.x > frame.w - 3) || (p.y > frame.h - 3 && q.y > frame.h - 3));
-  const sides = poly
-    .map((p, i) => {
-      const q = poly[(i + 1) % poly.length];
-      return { i, len: Math.hypot(q.x - p.x, q.y - p.y), line: fitLine([p, q]), border: onBorder(p, q) };
-    })
-    .filter((side) => !side.border);
-  if (sides.length < 4) return null;
-  const longest = sides.slice().sort((a, b) => b.len - a.len).slice(0, 4).sort((a, b) => a.i - b.i);
-  if (longest.some((side) => side.len < 10)) return null;
-  const corners: Point[] = [];
-  for (let s = 0; s < 4; s++) {
-    const p = intersect(longest[(s + 3) % 4].line, longest[s].line);
-    if (!p) return null;
-    corners.push(p);
+  let bestArea = Infinity;
+  let bestRect: CardCorners | null = null;
+  for (let i = 0; i < hull.length; i++) {
+    const a = hull[i], b = hull[(i + 1) % hull.length];
+    const ex = b.x - a.x, ey = b.y - a.y;
+    const len = Math.hypot(ex, ey);
+    if (len < 1e-5) continue;
+    const ux = ex / len, uy = ey / len;
+    const vx = -uy, vy = ux;
+    let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+    for (const p of hull) {
+      const pu = p.x * ux + p.y * uy;
+      const pv = p.x * vx + p.y * vy;
+      if (pu < minU) minU = pu;
+      if (pu > maxU) maxU = pu;
+      if (pv < minV) minV = pv;
+      if (pv > maxV) maxV = pv;
+    }
+    const area = (maxU - minU) * (maxV - minV);
+    if (area < bestArea) {
+      bestArea = area;
+      const toPt = (u: number, v: number): Point => ({ x: u * ux + v * vx, y: u * uy + v * vy });
+      const rect: Point[] = [toPt(minU, minV), toPt(maxU, minV), toPt(maxU, maxV), toPt(minU, maxV)];
+      let twice = 0;
+      for (let k = 0; k < 4; k++) twice += rect[k].x * rect[(k + 1) % 4].y - rect[(k + 1) % 4].x * rect[k].y;
+      if (twice < 0) rect.reverse();
+      bestRect = rect as CardCorners;
+    }
   }
-  if (!isConvex(corners)) return null;
-  let twice = 0;
-  for (let i = 0; i < 4; i++) twice += corners[i].x * corners[(i + 1) % 4].y - corners[(i + 1) % 4].x * corners[i].y;
-  if (twice < 0) corners.reverse();
-  const len = (i: number) => Math.hypot(corners[(i + 1) % 4].x - corners[i].x, corners[(i + 1) % 4].y - corners[i].y);
-  if (len(0) / len(2) > 3.2 || len(2) / len(0) > 3.2 || len(1) / len(3) > 3.2 || len(3) / len(1) > 3.2) return null;
-  return corners;
+  return bestRect;
 }
 
-/* ---------- homography + symmetric orthonormalization + 6-DoF Gauss-Newton PnP ---------- */
+/* ==========================================================================
+ * Homography + Symmetric Orthonormalization + Multi-Point 6-DoF LM PnP
+ * ========================================================================== */
 
 function homography(c: CardCorners): number[] | null {
   const src: [number, number][] = [[-0.5, 0.5], [0.5, 0.5], [0.5, -0.5], [-0.5, -0.5]];
@@ -1501,19 +2715,8 @@ function homography(c: CardCorners): number[] | null {
     m.push([u, v, 1, 0, 0, 0, -u * x, -v * x, x]);
     m.push([0, 0, 0, u, v, 1, -u * y, -v * y, y]);
   }
-  for (let col = 0; col < 8; col++) {
-    let pivot = col;
-    for (let r = col + 1; r < 8; r++) if (Math.abs(m[r][col]) > Math.abs(m[pivot][col])) pivot = r;
-    if (Math.abs(m[pivot][col]) < 1e-10) return null;
-    [m[col], m[pivot]] = [m[pivot], m[col]];
-    for (let r = 0; r < 8; r++) {
-      if (r === col) continue;
-      const k = m[r][col] / m[col][col];
-      for (let j = col; j < 9; j++) m[r][j] -= k * m[col][j];
-    }
-  }
-  const h = m.map((row, i) => row[8] / row[i]);
-  return [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1];
+  const h = solveLinear8(m);
+  return h ? [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1] : null;
 }
 
 function projectCardCorners(pose: CardPose, aspect: number, focal: number, px: number, py: number): CardCorners | null {
@@ -1537,7 +2740,29 @@ export function solveCardPose(
   py: number,
   lockedAspect: number | null = null,
 ): CardPose | null {
-  const h = homography(corners);
+  const corrs: Correspondence[] = [
+    { u: 0, v: 0, x: corners[0].x, y: corners[0].y, weight: 1 },
+    { u: 1, v: 0, x: corners[1].x, y: corners[1].y, weight: 1 },
+    { u: 1, v: 1, x: corners[2].x, y: corners[2].y, weight: 1 },
+    { u: 0, v: 1, x: corners[3].x, y: corners[3].y, weight: 1 },
+  ];
+  return solveCardPoseMultiPoint(corrs, corners, focal, px, py, lockedAspect);
+}
+
+/**
+ * Solves 6-DoF planar pose over arbitrary weighted fiducial correspondences (4 L-brackets + QR corners)
+ * using symmetric homography initialization + Levenberg-Marquardt reprojection refinement.
+ */
+function solveCardPoseMultiPoint(
+  corrs: Correspondence[],
+  initCorners: CardCorners,
+  focal: number,
+  px: number,
+  py: number,
+  lockedAspect: number | null = null,
+  initPose?: CardPose,
+): CardPose | null {
+  const h = homography(initCorners);
   if (!h) return null;
   const col = (i: number): V3 => [(h[i] - px * h[6 + i]) / focal, (h[3 + i] - py * h[6 + i]) / focal, h[6 + i]];
   let g1 = col(0), g2 = col(1), g3 = col(2);
@@ -1548,38 +2773,42 @@ export function solveCardPose(
   const rawAspect = height / width;
   const aspectForPnP = lockedAspect ?? rawAspect;
 
-  const u = scale(g1, 1 / width);
-  const v = scale(g2, 1 / height);
-  let normal = normalise(cross(u, v));
-  const mid = normalise(add(u, v));
-  const diff = normalise(sub(u, v));
-  let right = normalise(add(mid, diff));
-  let up = normalise(cross(normal, right));
-  normal = normalise(cross(right, up));
-
-  const geoScale = Math.sqrt(width * (height / Math.max(0.2, aspectForPnP)));
-  let t = scale(g3, 1 / geoScale);
+  let right: V3, up: V3, normal: V3, t: V3;
+  if (initPose) {
+    right = [...initPose.right];
+    up = [...initPose.up];
+    normal = [...initPose.normal];
+    t = [...initPose.position];
+  } else {
+    const u = scale(g1, 1 / width);
+    const v = scale(g2, 1 / height);
+    normal = normalise(cross(u, v));
+    const mid = normalise(add(u, v));
+    const diff = normalise(sub(u, v));
+    right = normalise(add(mid, diff));
+    up = normalise(cross(normal, right));
+    normal = normalise(cross(right, up));
+    const geoScale = Math.sqrt(width * (height / Math.max(0.2, aspectForPnP)));
+    t = scale(g3, 1 / geoScale);
+  }
   if (t[2] < 0.15) return null;
 
-  const halfH = aspectForPnP * 0.5;
-  const modelPts: [number, number][] = [
-    [-0.5, halfH],
-    [0.5, halfH],
-    [0.5, -halfH],
-    [-0.5, -halfH],
-  ];
+  const pts3d = corrs.map((c) => uvToCardXY(c.u, c.v, aspectForPnP));
+  let totalW = 0;
+  for (const c of corrs) totalW += c.weight;
+  if (totalW <= 0) return null;
 
   const evalError = (rX: V3, rY: V3, pos: V3): number => {
     let err2 = 0;
-    for (let i = 0; i < 4; i++) {
-      const [X, Y] = modelPts[i];
+    for (let i = 0; i < corrs.length; i++) {
+      const [X, Y] = pts3d[i];
       const cx = pos[0] + rX[0] * X + rY[0] * Y;
       const cy = pos[1] + rX[1] * X + rY[1] * Y;
       const cz = pos[2] + rX[2] * X + rY[2] * Y;
       if (cz <= 0.08) return Infinity;
-      const dx = (focal * cx) / cz + px - corners[i].x;
-      const dy = (focal * cy) / cz + py - corners[i].y;
-      err2 += dx * dx + dy * dy;
+      const dx = (focal * cx) / cz + px - corrs[i].x;
+      const dy = (focal * cy) / cz + py - corrs[i].y;
+      err2 += corrs[i].weight * (dx * dx + dy * dy);
     }
     return err2;
   };
@@ -1589,11 +2818,12 @@ export function solveCardPose(
   const jtj = new Float64Array(36);
   const jtr = new Float64Array(6);
 
-  for (let iter = 0; iter < 6; iter++) {
+  for (let iter = 0; iter < 8; iter++) {
     jtj.fill(0);
     jtr.fill(0);
-    for (let i = 0; i < 4; i++) {
-      const [X, Y] = modelPts[i];
+    for (let i = 0; i < corrs.length; i++) {
+      const [X, Y] = pts3d[i];
+      const w = corrs[i].weight;
       const qx = right[0] * X + up[0] * Y;
       const qy = right[1] * X + up[1] * Y;
       const qz = right[2] * X + up[2] * Y;
@@ -1601,8 +2831,8 @@ export function solveCardPose(
       if (cz <= 0.08) break;
       const invZ = 1 / cz;
       const invZ2 = invZ * invZ;
-      const rx = focal * cx * invZ + px - corners[i].x;
-      const ry = focal * cy * invZ + py - corners[i].y;
+      const rx = focal * cx * invZ + px - corrs[i].x;
+      const ry = focal * cy * invZ + py - corrs[i].y;
 
       const fx = focal * invZ;
       const fxz = -focal * cx * invZ2;
@@ -1611,9 +2841,9 @@ export function solveCardPose(
       const rowX = [fxz * qy, fx * qz - fxz * qx, -fx * qy, fx, 0, fxz];
       const rowY = [-fx * qz + fyz * qy, -fyz * qx, fx * qx, 0, fx, fyz];
       for (let a = 0; a < 6; a++) {
-        jtr[a] += rowX[a] * rx + rowY[a] * ry;
+        jtr[a] += w * (rowX[a] * rx + rowY[a] * ry);
         for (let b = a; b < 6; b++) {
-          jtj[a * 6 + b] += rowX[a] * rowX[b] + rowY[a] * rowY[b];
+          jtj[a * 6 + b] += w * (rowX[a] * rowX[b] + rowY[a] * rowY[b]);
         }
       }
     }
@@ -1653,7 +2883,7 @@ export function solveCardPose(
     up,
     normal,
     aspect: rawAspect,
-    reprojError: Math.sqrt(curErr2 / 4),
+    reprojError: Math.sqrt(curErr2 / totalW),
   };
 }
 
