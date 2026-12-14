@@ -775,7 +775,8 @@ type CameraBackdrop = {
 };
 
 function createCameraBackdrop(video: HTMLVideoElement): CameraBackdrop {
-  const texture = new THREE.Texture(video);
+  /* VideoTexture sets isVideoTexture = true so WebGL2 uses texImage2D(video) instead of texStorage2D(0, 0) */
+  const texture = new THREE.VideoTexture(video);
   texture.minFilter = THREE.LinearFilter;
   texture.magFilter = THREE.LinearFilter;
   texture.generateMipmaps = false;
@@ -818,13 +819,13 @@ function createCameraBackdrop(video: HTMLVideoElement): CameraBackdrop {
   return {
     scene,
     uploadFrame() {
-      if (video.readyState >= 2 && video.videoWidth > 0) {
+      if (video.readyState >= video.HAVE_CURRENT_DATA && video.videoWidth > 0) {
         texture.needsUpdate = true;
         uploaded = true;
       }
     },
     hasFrame() {
-      return uploaded;
+      return uploaded && video.readyState >= video.HAVE_CURRENT_DATA && video.videoWidth > 0;
     },
     updateCrop(videoAspect: number, canvasAspect: number) {
       /* Exact CSS object-fit: cover UV scaling matching coverScale() & camera.fov */
