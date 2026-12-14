@@ -110,8 +110,8 @@ export type DetectionResult = {
 const DESIGN_ASPECT = CARD_DESIGN.aspect;
 const MIN_AREA_FRACTION = 0.011;
 const MAX_AREA_FRACTION = 1.75;
-const MIN_ASPECT = 0.38;
-const MAX_ASPECT = 1.05;
+const MIN_ASPECT = 0.42;
+const MAX_ASPECT = 0.86;
 const MAX_KLT_POINTS = 40;
 const KLT_WIN_RAD = 3; /* 7x7 Lucas-Kanade window */
 
@@ -1080,7 +1080,9 @@ export class CardDetector {
     if (this.hasRedStamp(quad)) return null;
 
     const borderContrast = this.measureOuterBoundaryContrast(quad, surf);
-    if (borderContrast < 0.35) return null;
+    /* When creating the scene (cold start), require all visible edges to be genuine outer card
+       boundaries (prevents Stage 2B from slicing a portrait purple sheet in half to fake a landscape quad!) */
+    if (borderContrast < (previous ? 0.35 : 0.85)) return null;
 
     let oriented: CardCorners;
     if (previous) {
@@ -1092,6 +1094,7 @@ export class CardDetector {
         kLong = basePose.aspect > 1 ? 1 : 0;
         const rawAsp = basePose.aspect > 1 ? 1 / basePose.aspect : basePose.aspect;
         const isSteep = Math.abs(basePose.normal[2]) < 0.48;
+        /* Strictly require landscape physical ratio (more length than height, rejecting squares/tall strips) */
         if (!isSteep && (rawAsp < MIN_ASPECT || rawAsp > MAX_ASPECT)) return null;
       } else {
         const s0 = Math.hypot(quad[1].x - quad[0].x, quad[1].y - quad[0].y);
@@ -1111,13 +1114,26 @@ export class CardDetector {
         quad[(kLong + 4) % 4],
         quad[(kLong + 5) % 4],
       ];
+
+      /* Only create the scene in LANDSCAPE orientation (more horizontal length than vertical height):
+         1. The card's physical long edge must run primarily horizontally (|dx| > |dy| * 1.15),
+            rejecting vertical/portrait card orientation (90° rotated).
+         2. The apparent length along the long edge must strictly exceed the short edge (longLen > shortLen * 1.08). */
+      const longDx = ((candA[1].x - candA[0].x) + (candA[2].x - candA[3].x)) * 0.5;
+      const longDy = ((candA[1].y - candA[0].y) + (candA[2].y - candA[3].y)) * 0.5;
+      const longLen = Math.hypot(longDx, longDy);
+      const shortLen =
+        (Math.hypot(candA[3].x - candA[0].x, candA[3].y - candA[0].y) +
+          Math.hypot(candA[2].x - candA[1].x, candA[2].y - candA[1].y)) *
+        0.5;
+      if (Math.abs(longDx) <= Math.abs(longDy) * 1.15 || longLen <= shortLen * 1.08) {
+        return null;
+      }
+
+      /* Pick upright viewer-facing orientation: reader edge (BL..BR) lower on screen than back edge (TL..TR) */
       const topYA = (candA[0].y + candA[1].y) * 0.5;
       const botYA = (candA[2].y + candA[3].y) * 0.5;
-      if (Math.abs(botYA - topYA) > 6) {
-        oriented = botYA > topYA ? candA : candB;
-      } else {
-        oriented = candA[1].x >= candA[0].x ? candA : candB;
-      }
+      oriented = botYA >= topYA ? candA : candB;
     }
 
     const corrs: Correspondence[] = [
