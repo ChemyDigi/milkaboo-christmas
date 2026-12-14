@@ -115,6 +115,42 @@ const MAX_ASPECT = 0.86;
 const MAX_KLT_POINTS = 40;
 const KLT_WIN_RAD = 3; /* 7x7 Lucas-Kanade window */
 
+/* Precomputed tables for homography-rectified 2D scallop-arch pattern verifier (~0.4 ms/candidate) */
+const PAT_W = 72;
+const PAT_H = 48;
+const HP_W = PAT_W - 4; /* 68 */
+const HP_H = PAT_H - 4; /* 44 */
+const U_K_MIN = 4;
+const U_K_MAX = 25;
+const U_K_CNT = U_K_MAX - U_K_MIN + 1; /* 22 */
+const V_K_MIN = 2;
+const V_K_MAX = 15;
+const V_K_CNT = V_K_MAX - V_K_MIN + 1; /* 14 */
+
+const PAT_COS_U = new Float32Array(U_K_CNT * HP_W);
+const PAT_SIN_U = new Float32Array(U_K_CNT * HP_W);
+for (let ki = 0; ki < U_K_CNT; ki++) {
+  const k = U_K_MIN + ki;
+  const off = ki * HP_W;
+  for (let x = 0; x < HP_W; x++) {
+    const a = (2 * Math.PI * k * x) / HP_W;
+    PAT_COS_U[off + x] = Math.cos(a);
+    PAT_SIN_U[off + x] = Math.sin(a);
+  }
+}
+
+const PAT_COS_V = new Float32Array(V_K_CNT * HP_H);
+const PAT_SIN_V = new Float32Array(V_K_CNT * HP_H);
+for (let ki = 0; ki < V_K_CNT; ki++) {
+  const k = V_K_MIN + ki;
+  const off = ki * HP_H;
+  for (let y = 0; y < HP_H; y++) {
+    const a = (2 * Math.PI * k * y) / HP_H;
+    PAT_COS_V[off + y] = Math.cos(a);
+    PAT_SIN_V[off + y] = Math.sin(a);
+  }
+}
+
 type Correspondence = {
   u: number;
   v: number;
@@ -191,6 +227,13 @@ export class CardDetector {
   private lastPose: CardPose | null = null;
   /** Self-calibrated live surface RGB of the user's physical printed card (adapts to any printer/lighting) */
   private lockedColor: { r: number; g: number; b: number } | null = null;
+
+  /* Reusable scratch buffers for homography-rectified scallop pattern verification */
+  private readonly patGrid = new Float32Array(PAT_W * PAT_H);
+  private readonly patBlurH = new Float32Array(PAT_W * PAT_H);
+  private readonly patHp = new Float32Array(HP_W * HP_H);
+  private readonly patUAcc = new Float32Array(U_K_CNT);
+  private readonly patVAcc = new Float32Array(V_K_CNT);
 
   private resize(w: number, h: number) {
     if (w === this.w && h === this.h) return;
@@ -638,7 +681,16 @@ export class CardDetector {
     const borderContrast = isCloseUpKlt ? 0.85 : this.measureOuterBoundaryContrast(corners, surf);
     if (!isCloseUpKlt && borderContrast < 0.30) return null;
 
-    const textureScore = this.measureScallopTexture(corners, surf.luma);
+    /* If KLT scallop lock drops low while full card is visible, re-verify the 2D scallop pattern
+       so tracking can never drift onto a solid purple wall/pillow if the card is moved away. */
+    let textureScore: number;
+    if (!isCloseUpKlt && visibleEdges >= 4 && inlierKlt.length < 6) {
+      const pat = this.verifyScallopPattern(corners, surf.luma);
+      if (!pat.pass) return null;
+      textureScore = pat.score;
+    } else {
+      textureScore = this.measureScallopTexture(corners, surf.luma);
+    }
 
     const Hfinal = uvToScreenHomography(corners);
     const Hinv = Hfinal ? invertHomography3x3(Hfinal) : null;
@@ -804,7 +856,7 @@ export class CardDetector {
     blobs.sort((a, b) => b.area - a.area);
 
     let best: { result: DetectionResult; score: number } | null = null;
-    for (const blob of blobs.slice(0, 4)) {
+    for (const blob of blobs.slice(0, 6)) {
       const hull = computeConvexHull(blob.boundary);
       if (hull.length < 4) continue;
 
@@ -1032,9 +1084,9 @@ export class CardDetector {
         }
         if (oob) continue;
 
-        /* Quick surface pre-check: reject dark navy, crimson red, bright blank white, and wood/green */
+        /* Quick surface pre-check: require genuine lavender-purple color before testing quad */
         const surf = this.samplePurpleSurface(quad as CardCorners);
-        if (!surf || !this.acceptsSurface(surf, false, quad as CardCorners)) continue;
+        if (!surf || !this.acceptsSurface(surf, false)) continue;
 
         tested++;
         const built = this.finalizeCandidateQuad(
@@ -1074,7 +1126,7 @@ export class CardDetector {
     if (quadArea < frame * MIN_AREA_FRACTION * 0.65 || quadArea > frame * maxA) return null;
 
     const surf = this.samplePurpleSurface(quad);
-    if (!surf || surf.luma < 24 || !this.acceptsSurface(surf, false, quad)) return null;
+    if (!surf || surf.luma < 24 || !this.acceptsSurface(surf, false)) return null;
 
     /* Reject white wish half if it has the crimson Merry Christmas stamp */
     if (this.hasRedStamp(quad)) return null;
@@ -1148,7 +1200,13 @@ export class CardDetector {
     const finalCorners = projectCardCornersSafe(pose, aspect, focal, px, py);
     if (!finalCorners || !isConvex(finalCorners)) return null;
 
-    const textureScore = this.measureScallopTexture(finalCorners, surf.luma);
+    /* Hard pattern gate: require the card's exact repeating bright-on-lavender 2D scalloped arch
+       signature (positive bright-ridge skewness + 4-quadrant 2D curves + 2D periodic DFT peaks).
+       Rejects solid/shaded/wrinkled/noisy purple walls, pillows, clothes, stripes, dark dots, and text! */
+    const pattern = this.verifyScallopPattern(finalCorners, surf.luma);
+    if (!pattern.pass) return null;
+    const textureScore = pattern.score;
+
     const reprojFit = Math.max(0, 1 - pose.reprojError / 8);
     /* Prefer larger, scalloped, lavender-hued quads over tiny flat background clutter squares */
     const lavenderBonus = surf.b >= surf.r - 12 ? 0.08 : 0;
@@ -1206,13 +1264,14 @@ export class CardDetector {
     };
   }
 
-  private acceptsSurface(surf: SurfaceStats, tracking: boolean, corners?: CardCorners): boolean {
+  private acceptsSurface(surf: SurfaceStats, tracking: boolean): boolean {
     if (surf.luma < 22 || surf.spread > 78) return false;
     /* Strong purple mask match */
     if (surf.purpleRatio >= (tracking ? 0.38 : 0.52)) return true;
 
-    /* Hard-reject non-purple colors: crimson/red, wood/yellow, dark navy, forest green */
+    /* Hard-reject non-purple colors: crimson/red, wood/yellow, dark navy, forest green, hot pink */
     if (surf.r > surf.b * 1.62 + 12 || surf.b < surf.g * 0.76 - 2) return false;
+    if (surf.r > surf.b + 22 && surf.b > surf.g + 14) return false;
     if (surf.r < surf.g * 0.86 - 6) return false;
     if (surf.g > surf.r + 12 && surf.g > surf.b + 12) return false;
 
@@ -1225,60 +1284,193 @@ export class CardDetector {
       if (dist < 75) return true;
     }
 
-    /* Blackbody-invariant purple-vs-green ratio M = (R * B) / (G * G) */
+    /* Blackbody-invariant purple-vs-green ratio M = (R * B) / (G * G).
+       Always strictly requires lavender/mauve/periwinkle chromaticity — never accepts neutral grey/white. */
     const m = surf.g > 10 ? (surf.r * surf.b) / (surf.g * surf.g) : 0;
-    if (m >= 1.11) return true;
-    if (m >= 1.02 && surf.b > surf.g + 8 && surf.b > surf.r + 12 && surf.luma >= 65) return true;
-
-    /* Extreme AWB / CMYK washout fallback: if phone AWB completely neutralized the pastel purple
-       sheet into cool-grey/mauve, accept ONLY when ALL 4 interior quadrants contain the isotropic
-       2D scalloped arch pattern (rejects blank paper, solid cards, 1D wish lines, and old white QR). */
-    if (corners && surf.b >= surf.g - 8 && surf.r >= surf.g * 0.88 - 4 && surf.luma < 210) {
-      const qTex = this.measureUniformScallopTexture(corners, surf.luma);
-      if (qTex >= 0.22) return true;
-    }
+    if (m >= 1.11 && m <= 2.45) return true;
+    if (m >= 1.03 && m <= 2.45 && surf.b > surf.g + 8 && surf.b > surf.r + 12 && surf.luma >= 65) return true;
     return false;
   }
 
   /**
-   * Measures the MINIMUM 2D isotropic scallop-pattern texture across all 4 quadrants (0..1).
-   * Requires BOTH horizontal AND vertical edge energy in every quadrant:
-   * - High on the 2D curved scallop arches covering the entire purple sheet.
-   * - Zero on blank paper, solid color cards, 1D ruled writing lines, and isolated center QR!
+   * Homography-rectified 2D scallop-arch pattern verifier (~0.4 ms per candidate quad).
+   * Warps the quad interior `[0.05..0.95]^2` to a canonical `72x48` patch, applies a separable
+   * 5x5 high-pass filter, and checks 4 independent structural properties of the card's pattern:
+   *  1. `relC`: local high-pass contrast relative to card luminance (rejects solid/shaded/wrinkled objects)
+   *  2. `skew`: positive bright-ridge skewness — thin bright lilac arches over darker lavender fill
+   *             (rejects random fabric noise, shadows, dark polka dots, dark grids, and printed text)
+   *  3. `qMin`: minimum isotropic 2D gradient across all 4 quadrants (rejects 1D stripes & partial clutter)
+   *  4. `uPk` & `vPk`: 2D periodic DFT peak-to-mean ratio along both card axes (rejects all non-periodic
+   *             room textures such as cloth, walls, pillows, curtains, carpets, and wood grain)
    */
-  private measureUniformScallopTexture(corners: CardCorners, baseLuma: number): number {
+  private verifyScallopPattern(
+    corners: CardCorners,
+    baseLuma: number,
+  ): { pass: boolean; score: number } {
     const H = uvToScreenHomography(corners);
-    if (!H) return 0;
-    const { w, h } = this;
-    const quads: [number, number, number, number][] = [
-      [0.10, 0.44, 0.14, 0.46],
-      [0.56, 0.90, 0.14, 0.46],
-      [0.10, 0.44, 0.54, 0.86],
-      [0.56, 0.90, 0.54, 0.86],
-    ];
-    let minQ = 1;
-    const normDenom = Math.max(12, baseLuma * 0.055);
-    for (const [u0, u1, v0, v1] of quads) {
-      let gxSum = 0, gySum = 0, cnt = 0, darkInk = 0;
-      for (let gy = 0; gy < 5; gy++) {
-        const v = v0 + ((v1 - v0) * (gy + 0.5)) / 5;
-        for (let gx = 0; gx < 5; gx++) {
-          const u = u0 + ((u1 - u0) * (gx + 0.5)) / 5;
-          const p = applyHomography(H, u, v);
-          if (p.x < 3 || p.y < 3 || p.x >= w - 3 || p.y >= h - 3) continue;
-          const lum = this.sampleGray(p.x, p.y);
-          if (lum < baseLuma * 0.65) darkInk++;
-          gxSum += Math.abs(this.sampleGray(p.x + 1.5, p.y) - this.sampleGray(p.x - 1.5, p.y));
-          gySum += Math.abs(this.sampleGray(p.x, p.y + 1.5) - this.sampleGray(p.x, p.y - 1.5));
-          cnt++;
+    if (!H) return { pass: false, score: 0 };
+
+    const { w, h, patGrid, patBlurH, patHp, patUAcc, patVAcc } = this;
+    let oob = 0;
+    const maxOob = (PAT_W * PAT_H * 0.2) | 0;
+
+    for (let gy = 0; gy < PAT_H; gy++) {
+      const v = 0.05 + (0.9 * gy) / (PAT_H - 1);
+      const rowOff = gy * PAT_W;
+      for (let gx = 0; gx < PAT_W; gx++) {
+        const u = 0.05 + (0.9 * gx) / (PAT_W - 1);
+        const p = applyHomography(H, u, v);
+        if (p.x < 1 || p.y < 1 || p.x >= w - 2 || p.y >= h - 2) {
+          oob++;
+          if (oob > maxOob) return { pass: false, score: 0 };
+          patGrid[rowOff + gx] = baseLuma;
+        } else {
+          patGrid[rowOff + gx] = this.sampleGray(p.x, p.y);
         }
       }
-      if (cnt < 8 || darkInk > cnt * 0.25) return 0;
-      const minAxis = Math.min(gxSum / cnt, gySum / cnt);
-      const score = Math.min(1, minAxis / normDenom);
-      if (score < minQ) minQ = score;
     }
-    return minQ;
+
+    /* Separable 5x5 local mean -> high-pass `patHp` (68x44) */
+    for (let y = 0; y < PAT_H; y++) {
+      const r = y * PAT_W;
+      for (let x = 2; x < PAT_W - 2; x++) {
+        patBlurH[r + x] =
+          (patGrid[r + x - 2] +
+            patGrid[r + x - 1] +
+            patGrid[r + x] +
+            patGrid[r + x + 1] +
+            patGrid[r + x + 2]) *
+          0.2;
+      }
+    }
+
+    let sumHp = 0;
+    let sumAbs = 0;
+    const hpN = HP_W * HP_H;
+    for (let hy = 0; hy < HP_H; hy++) {
+      const y = hy + 2;
+      const r0 = (y - 2) * PAT_W;
+      const r1 = (y - 1) * PAT_W;
+      const r2 = y * PAT_W;
+      const r3 = (y + 1) * PAT_W;
+      const r4 = (y + 2) * PAT_W;
+      const hRow = hy * HP_W;
+      for (let hx = 0; hx < HP_W; hx++) {
+        const x = hx + 2;
+        const mean5 = (patBlurH[r0 + x] + patBlurH[r1 + x] + patBlurH[r2 + x] + patBlurH[r3 + x] + patBlurH[r4 + x]) * 0.2;
+        const hp = patGrid[r2 + x] - mean5;
+        patHp[hRow + hx] = hp;
+        sumHp += hp;
+        sumAbs += hp < 0 ? -hp : hp;
+      }
+    }
+
+    const denomLuma = Math.max(25, baseLuma);
+    const relC = sumAbs / hpN / denomLuma;
+    if (relC < 0.01) return { pass: false, score: 0 };
+
+    /* 2. Positive bright-ridge skewness (thin light lilac arches on darker lavender ground) */
+    const meanHp = sumHp / hpN;
+    let m2 = 0;
+    let m3 = 0;
+    for (let i = 0; i < hpN; i++) {
+      const d = patHp[i] - meanHp;
+      const d2 = d * d;
+      m2 += d2;
+      m3 += d2 * d;
+    }
+    const std = Math.sqrt(m2 / hpN);
+    const skew = std > 1e-4 ? m3 / hpN / (std * std * std) : 0;
+    if (skew < 0.35) return { pass: false, score: 0 };
+
+    /* 3. 4-Quadrant isotropic 2D gradient check (curves run in BOTH U and V across the entire card) */
+    const midX = HP_W >> 1;
+    const midY = HP_H >> 1;
+    let qMin = 1e9;
+    for (let qy = 0; qy < 2; qy++) {
+      const y0 = qy === 0 ? 0 : midY;
+      const y1 = qy === 0 ? midY : HP_H;
+      for (let qx = 0; qx < 2; qx++) {
+        const x0 = qx === 0 ? 0 : midX;
+        const x1 = qx === 0 ? midX : HP_W;
+        let dUSum = 0, dUCnt = 0;
+        let dVSum = 0, dVCnt = 0;
+        for (let y = y0; y < y1; y++) {
+          const r = y * HP_W;
+          for (let x = x0; x < x1 - 1; x++) {
+            dUSum += Math.abs(patHp[r + x + 1] - patHp[r + x]);
+            dUCnt++;
+          }
+        }
+        for (let y = y0; y < y1 - 1; y++) {
+          const r = y * HP_W;
+          const rn = r + HP_W;
+          for (let x = x0; x < x1; x++) {
+            dVSum += Math.abs(patHp[rn + x] - patHp[r + x]);
+            dVCnt++;
+          }
+        }
+        const qVal = Math.min(dUSum / Math.max(1, dUCnt), dVSum / Math.max(1, dVCnt)) / denomLuma;
+        if (qVal < qMin) qMin = qVal;
+      }
+    }
+    if (qMin < 0.012) return { pass: false, score: 0 };
+
+    /* 4. 2D periodic DFT peak-to-mean power ratio along U (rows) and V (columns) */
+    patUAcc.fill(0);
+    for (let y = 2; y < HP_H - 1; y += 3) {
+      const r = y * HP_W;
+      for (let ki = 0; ki < U_K_CNT; ki++) {
+        const tOff = ki * HP_W;
+        let re = 0, im = 0;
+        for (let x = 0; x < HP_W; x++) {
+          const v = patHp[r + x];
+          re += v * PAT_COS_U[tOff + x];
+          im += v * PAT_SIN_U[tOff + x];
+        }
+        patUAcc[ki] += re * re + im * im;
+      }
+    }
+    let uMax = 0, uSum = 0;
+    for (let ki = 0; ki < U_K_CNT; ki++) {
+      const p = patUAcc[ki];
+      uSum += p;
+      if (p > uMax) uMax = p;
+    }
+    const uPk = uSum > 1e-6 ? uMax / (uSum / U_K_CNT) : 0;
+    if (uPk < 2.15) return { pass: false, score: 0 };
+
+    patVAcc.fill(0);
+    for (let x = 2; x < HP_W - 1; x += 4) {
+      for (let ki = 0; ki < V_K_CNT; ki++) {
+        const tOff = ki * HP_H;
+        let re = 0, im = 0;
+        for (let y = 0; y < HP_H; y++) {
+          const v = patHp[y * HP_W + x];
+          re += v * PAT_COS_V[tOff + y];
+          im += v * PAT_SIN_V[tOff + y];
+        }
+        patVAcc[ki] += re * re + im * im;
+      }
+    }
+    let vMax = 0, vSum = 0;
+    for (let ki = 0; ki < V_K_CNT; ki++) {
+      const p = patVAcc[ki];
+      vSum += p;
+      if (p > vMax) vMax = p;
+    }
+    const vPk = vSum > 1e-6 ? vMax / (vSum / V_K_CNT) : 0;
+    if (vPk < 1.95) return { pass: false, score: 0 };
+
+    const score = Math.min(
+      1,
+      Math.min(1, relC / 0.032) * 0.25 +
+        Math.min(1, skew / 1.35) * 0.25 +
+        Math.min(1, qMin / 0.04) * 0.20 +
+        Math.min(1, uPk / 4.2) * 0.15 +
+        Math.min(1, vPk / 3.2) * 0.15,
+    );
+    return { pass: true, score };
   }
 
   private isOnCardSurface(ix: number, iy: number): boolean {
