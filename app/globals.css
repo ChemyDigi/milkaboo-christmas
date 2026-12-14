@@ -1,0 +1,116 @@
+@import "tailwindcss";
+
+/* ---------- tokens: colours from the brand (logo, mascot video, the lavender of the menu-button mockups) ---------- */
+:root {
+  --bg: #ebe2f4;            /* lavender ground, from the mockups */
+  --surface: #ddd0ec;       /* one tone step deeper */
+  --milk: #fbf9fd;          /* the menu's white field, the hamburger's white */
+  --ink: #241a33;           /* deep plum, the logo's outlines read against lavender */
+  --muted: #5e5470;
+  --accent: #ff7cbe;        /* the cow's cheeks */
+  --accent-strong: #ff5faf;
+  --accent-ink: #241a33;
+
+  --font-display: var(--font-lato);
+  --font-text: var(--font-lato);
+  /* --font-lato, --font-jamoa and --font-bherisi come from next/font's classes on <html> */
+
+  --step-small: clamp(0.8125rem, 0.79rem + 0.1vw, 0.875rem);
+  --step-body: clamp(1.0625rem, 1rem + 0.25vw, 1.1875rem);
+  --step-lead: clamp(1.25rem, 1.1rem + 0.7vw, 1.625rem);
+  --step-head: clamp(2rem, 1.3rem + 3vw, 3.5rem);
+  --step-display: clamp(2.75rem, 6.4vw, 6.25rem);
+
+  --margin: clamp(1rem, 2.2vw, 2rem);
+  --anchor: 8vw;                       /* the one left line the hero text, the pearls and the headings share */
+  --gutter: clamp(1rem, 2vw, 2rem);
+  --section: clamp(5rem, 12vw, 13rem);
+  --radius: 999px;                     /* one shape for the page: the circle */
+  --header-h: clamp(6.25rem, 11vh, 8.25rem);
+
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in-out: cubic-bezier(0.76, 0, 0.24, 1);
+  --ease-soft: cubic-bezier(0.33, 1, 0.68, 1);
+  --t-press: 140ms;
+  --t-hover: 180ms;
+  --t-ui: 240ms;
+  --t-reveal: 800ms;
+}
+
+@media (max-width: 63.9rem) {
+  :root { --anchor: 1.25rem; }
+}
+@media (max-width: 47.9rem) {
+  :root { --header-h: 5.75rem; }
+}
+
+/* ---------- hide scrollbar globally ---------- */
+html,
+body,
+* {
+  scrollbar-width: none !important;
+  -ms-overflow-style: none !important;
+}
+
+html::-webkit-scrollbar,
+body::-webkit-scrollbar,
+*::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+  background: transparent !important;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  scroll-behavior: auto;
+  background: var(--bg);
+}
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font-family: var(--font-text); font-size: var(--step-body); line-height: 1.5;
+  font-kerning: normal; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
+}
+h1, h2, h3, p, figure, blockquote, ul, ol { margin: 0; }
+ul[class], ol[class] { padding: 0; list-style: none; }
+img, video, svg { display: block; max-width: 100%; }
+button, input { font: inherit; color: inherit; }
+button { background: none; border: 0; padding: 0; cursor: pointer; }
+a { color: inherit; }
+:target { scroll-margin-top: 2rem; }
+::selection { background: var(--accent); color: var(--accent-ink); }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+h1, h2, h3 { font-family: var(--font-display); font-weight: 600; text-wrap: balance; hyphens: none; letter-spacing: -0.03em; }
+p { text-wrap: pretty; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+.font-bherisi {
+  font-family: var(--font-bherisi), "Bherisi", sans-serif !important;
+}
+.font-jamoa { font-family: var(--font-jamoa); }
+.font-lato { font-family: var(--font-lato); }
+
+/* ---------- controls ---------- */
+.button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 0.6em;
+  min-height: 3.25rem; padding: 0 1.6rem; border-radius: var(--radius);
+  background: var(--accent); color: var(--accent-ink); font-weight: 500; text-decoration: none; white-space: nowrap;
+  transition: transform var(--t-press) var(--ease-out), background-color var(--t-hover) ease;
+}
+.button:active { transform: scale(0.97); }
+.button--ink { background: var(--milk); color: var(--ink); }
+.link { text-decoration: underline; text-decoration-color: transparent; text-underline-offset: 0.2em; text-decoration-thickness: 0.07em; transition: text-decoration-color var(--t-hover) ease; }
+@media (hover: hover) and (pointer: fine) {
+  .button:hover { background-color: var(--accent-strong); }
+  .button--ink:hover { background-color: var(--bg); }
+  .link:hover { text-decoration-color: currentColor; }
+}
+
+/* ---------- header ---------- */
+.header {
+  position: fixed; inset: 0 0 auto 0; z-index: 40; height: var(--header-h);
+  display: flex; align-items: center; padding-inline: var(--margin);
+}
+.header__logo { display: block; height: calc(var(--header-h) - 1.25rem); margin-left: clamp(1rem, 2.5vw, 2.5rem); }
+.header__logo img { height: 100%; width: auto; }
