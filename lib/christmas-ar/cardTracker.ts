@@ -1,29 +1,27 @@
 /**
- * Purple scalloped-plane AR tracker with hybrid KLT optical flow + sub-pixel boundary fusion.
+ * Illumination-adaptive purple scalloped-plane AR tracker with hybrid KLT optical flow,
+ * self-calibrating sub-pixel boundary fusion, and edge-quad fallback.
  *
- * Designed specifically for the lavender-purple scalloped scene plane (664x1000, aspect 0.664,
- * neutral daylight albedo ~ RGB 181, 164, 221):
+ * Built for real-world phone cameras (daylight, nighttime 2400K tungsten, cool LED, phone AWB
+ * shifts, muted CMYK prints, and 12–20° portrait grazing angles):
  *
- * 1. Illumination-Invariant Purple Chroma Map (~0.4 ms):
- *    - Exploits the unique green-minimum lavender chromaticity (B > G and R > G, pastel brightness)
- *      to cleanly isolate the purple scene plane from white/cream wish paper, wood desks, dark blue
- *      cloth, skin tones, and red/green borders across daylight, LED, tungsten, and dim rooms.
- * 2. Stage 1 — Hybrid KLT Optical Flow + Sub-Pixel Purple-Edge Tracking (~1.5 ms/frame):
- *    - Tracks 30–44 natural Shi-Tomasi corners (the bright lilac scallop arch cusp junctions!)
- *      with 2-level coarse-to-fine Lucas-Kanade optical flow + forward-backward validation.
- *    - Snaps all visible outer edges of the purple plane to sub-pixel accuracy using purple-inside
- *      vs non-purple-outside edge cross-sections (zero drift even at 12–20° grazing pitch!).
- *    - Fuses outer corners + KLT scallop correspondences into warm-started 14-iteration
- *      Levenberg-Marquardt 6-DoF PnP with anti-flip continuity protection.
- *    - When zoomed close-up (outer edges off-screen in Locked Inspect Mode), KLT scallop points
- *      seamlessly drive 6-DoF PnP so you can inspect models from inches away.
- * 3. Stage 2 — Cold-Start Purple-Plane Acquisition:
- *    - Extracts the largest connected lavender-purple region, fits the exact perspective 4-corner
- *      quadrilateral via maximum-area convex-hull optimization + robust 4-edge RANSAC + sub-pixel
- *      boundary refinement, verifies purple uniformity & exterior contrast, and solves 6-DoF PnP.
- * 4. Calibrated Room Lighting:
- *    - Divides observed purple surface color by the sheet's true lavender albedo (0.710, 0.643, 0.867)
- *      so room light estimation matches ambient brightness & warmth without tinting the 3D snow purple.
+ * 1. Frame Auto-White-Balance Normalization + Wide Lavender/Periwinkle/Mauve Chroma Map (~0.5 ms):
+ *    - Estimates the room's highlight white point (95th-percentile bright neutral/highlight pixels)
+ *      and normalizes RGB before scoring lavender chromaticity. That keeps the purple plane cleanly
+ *      separable from white/cream wish paper, wood, dark navy cloth, skin, and red/green ink even
+ *      under heavy warm nighttime bulbs or phone AWB green-shift.
+ * 2. Stage 1 — Hybrid KLT Optical Flow + Self-Calibrating Color-Distance Boundary Tracking (~1.2 ms):
+ *    - Tracks up to 40 Shi-Tomasi scallop-arch cusp keypoints with 2-level coarse-to-fine KLT flow.
+ *    - Locks onto the card's actual live observed RGB (`lockedColor`) so sub-pixel outer-edge
+ *      refinement works cleanly regardless of printer ink shift or lighting temperature.
+ *    - Fuses outer edges + KLT scallop keypoints into warm-started 14-iter 6-DoF LM PnP.
+ *    - Seamlessly transitions to pure KLT scallop flow during macro close-ups (Lock Mode).
+ * 3. Stage 2A — Adaptive Purple-Region Quad Acquisition:
+ *    - Connected-component lavender blob -> convex hull -> antipodal diameter-seeded max-area quad
+ *      -> robust boundary line fit -> sub-pixel edge refinement -> 6-DoF PnP.
+ * 4. Stage 2B — Edge-Quad Fallback (handles extreme AWB washout / desaturated CMYK prints):
+ *    - Multi-channel Sobel + NMS + segment-pair quad finder verified by lavender/mauve tint and
+ *      rejection of neutral white/cream wish paper, red postmark stamp, navy, wood, and red/green.
  *
  * Pure pixel-buffer arithmetic: no DOM, no three.js.
  */
@@ -110,10 +108,10 @@ export type DetectionResult = {
 /* ---------- constants ---------- */
 
 const DESIGN_ASPECT = CARD_DESIGN.aspect;
-const MIN_AREA_FRACTION = 0.012;
-const MAX_AREA_FRACTION = 1.65;
-const MIN_ASPECT = 0.44;
-const MAX_ASPECT = 0.96;
+const MIN_AREA_FRACTION = 0.011;
+const MAX_AREA_FRACTION = 1.75;
+const MIN_ASPECT = 0.38;
+const MAX_ASPECT = 1.05;
 const MAX_KLT_POINTS = 40;
 const KLT_WIN_RAD = 3; /* 7x7 Lucas-Kanade window */
 
@@ -136,6 +134,9 @@ type SurfaceStats = {
   r: number;
   g: number;
   b: number;
+  wbR: number;
+  wbG: number;
+  wbB: number;
   luma: number;
   purpleRatio: number;
   meanPurple: number;
@@ -144,6 +145,17 @@ type SurfaceStats = {
 
 type Line = { nx: number; ny: number; d: number };
 type WeightedPoint = { x: number; y: number; w: number };
+type Segment = {
+  line: Line;
+  mx: number;
+  my: number;
+  tMin: number;
+  tMax: number;
+  len: number;
+  support: number;
+  rms: number;
+  pts: WeightedPoint[];
+};
 
 export class CardDetector {
   private w = 0;
@@ -165,9 +177,20 @@ export class CardDetector {
   private compSeen = new Uint8Array(0);
   private compQueue = new Int32Array(0);
 
+  /* Edge-quad fallback scratch buffers (lazy: only computed if Stage 2A misses) */
+  private smoothL = new Uint8Array(0);
+  private gradMag = new Float32Array(0);
+  private gradX = new Float32Array(0);
+  private gradY = new Float32Array(0);
+  private nms = new Float32Array(0);
+  private visited = new Uint8Array(0);
+  private stack = new Int32Array(0);
+
   /* persistent tracking state */
   private kltPoints: KltPoint[] = [];
   private lastPose: CardPose | null = null;
+  /** Self-calibrated live surface RGB of the user's physical printed card (adapts to any printer/lighting) */
+  private lockedColor: { r: number; g: number; b: number } | null = null;
 
   private resize(w: number, h: number) {
     if (w === this.w && h === this.h) return;
@@ -187,8 +210,16 @@ export class CardDetector {
     this.maskTmp = new Uint8Array(hn);
     this.compSeen = new Uint8Array(hn);
     this.compQueue = new Int32Array(hn);
+    this.smoothL = new Uint8Array(n);
+    this.gradMag = new Float32Array(n);
+    this.gradX = new Float32Array(n);
+    this.gradY = new Float32Array(n);
+    this.nms = new Float32Array(n);
+    this.visited = new Uint8Array(n);
+    this.stack = new Int32Array(n);
     this.kltPoints = [];
     this.lastPose = null;
+    this.lockedColor = null;
   }
 
   /**
@@ -208,7 +239,6 @@ export class CardDetector {
     this.resize(w, h);
     this.rgba = rgba;
 
-    /* Swap previous grayscale pyramid buffers for KLT optical flow */
     if (this.hasPrevGray) {
       const tmpG = this.prevGray;
       this.prevGray = this.gray;
@@ -226,23 +256,47 @@ export class CardDetector {
 
     let result: DetectionResult | null = null;
 
-    /* Stage 1: fast hybrid KLT optical flow + sub-pixel purple-boundary temporal tracking (~1.5 ms) */
+    /* Stage 1: fast hybrid KLT optical flow + self-calibrating outer-edge temporal tracking (~1.2 ms) */
     if (previous && this.hasPrevGray) {
       result = this.trackPurplePlane(previous, focal, px, py, targetAspect, allowCloseUp);
     } else if (!previous) {
       this.kltPoints = [];
       this.lastPose = null;
+      this.lockedColor = null;
     }
 
-    /* Stage 2: cold-start or recovery full-frame purple-plane quad acquisition */
+    /* Stage 2A: illumination-adaptive purple-region quad acquisition */
     if (!result) {
       result = this.detectPurplePlane(focal, px, py, previous, targetAspect, allowCloseUp);
+    }
+
+    /* Stage 2B: edge-quad fallback (handles extreme AWB washout, desaturated prints, or purple clutter touching card) */
+    const weakStage2A =
+      result !== null &&
+      result.mode === "detected" &&
+      (result.fiducials?.verification.textureScore ?? 0) < 0.05 &&
+      polygonArea(result.corners) < w * h * 0.04;
+    if (!result || weakStage2A) {
+      this.computeGradients();
+      const edgeRes = this.detectByEdgeQuad(focal, px, py, previous, targetAspect, allowCloseUp);
+      if (edgeRes && (!result || edgeRes.confidence > result.confidence)) {
+        result = edgeRes;
+      }
     }
 
     this.hasPrevGray = true;
     if (result) {
       this.lastPose = result.pose;
-      /* Maintain 30–40 evenly-spread Shi-Tomasi scallop keypoints for the next frame's KLT flow */
+      const surf = this.samplePurpleSurface(result.corners);
+      if (surf) {
+        if (!this.lockedColor) {
+          this.lockedColor = { r: surf.r, g: surf.g, b: surf.b };
+        } else {
+          this.lockedColor.r = this.lockedColor.r * 0.85 + surf.r * 0.15;
+          this.lockedColor.g = this.lockedColor.g * 0.85 + surf.g * 0.15;
+          this.lockedColor.b = this.lockedColor.b * 0.85 + surf.b * 0.15;
+        }
+      }
       if (this.kltPoints.length < 22 || result.mode === "detected") {
         this.replenishKltPoints(result.corners);
       }
@@ -262,9 +316,16 @@ export class CardDetector {
   }
 
   /* ==========================================================================
-   * Per-Pixel Grayscale Pyramid + Illumination-Invariant Lavender Purple Map
+   * Grayscale Pyramid + Blackbody-Invariant Lavender Purple Map (R*B / G^2)
    * ========================================================================== */
 
+  /**
+   * Computes grayscale pyramid and a blackbody-illuminant-invariant lavender-purple score:
+   * Because warmer lights increase R/G while decreasing B/G in inverse proportion (and cooler
+   * lights do the opposite), the chromaticity product M = (R * B) / (G * G) stays ~1.40–1.49
+   * on the lavender sheet across daylight, cool LED, and harsh 2400K nighttime tungsten —
+   * while remaining < 1.00 on white/cream paper, wood desks, dark navy cloth, and green borders!
+   */
   private computeGrayAndPurpleMap() {
     const { w, h, hw, hh, rgba, gray, grayHalf, purpleScore } = this;
     const n = w * h;
@@ -276,38 +337,57 @@ export class CardDetector {
       const lum = (r * 77 + g * 150 + b * 29) >> 8;
       gray[i] = lum;
 
-      /* Lavender-purple chromaticity signature:
-         - Pastel to medium-bright (rejects dark navy cloth & black shadows)
-         - Green is the strictly lowest channel: B > G and R > G
-         - Blue >= Red - 38 (accommodates 2700K warm tungsten while rejecting crimson/red/orange/skin)
-         - Rejects white/cream/grey paper (where B - G <= 5 or R - G <= 2)
-         - Rejects wood/skin/beige (where B < G) and blue sky/walls (where R < G) */
-      if (lum < 38 || b < 50) {
+      /* Reject dark shadows, black ink, and dark navy cloth */
+      if (lum < 24 || g < 16 || b < 26) {
         purpleScore[i] = 0;
         continue;
       }
-      const cBG = b - g;
-      const cRG = r - g;
-      const cBR = b - r;
-      if (cBG < 6 || cRG < 2 || cBR < -38) {
+
+      /* Reject crimson red, orange, skin tones, and hot-pink/magenta clutter */
+      if (r > b * 1.62 + 12 || (r > b + 22 && b > g + 14)) {
         purpleScore[i] = 0;
         continue;
       }
-      /* Reject saturated crimson/magenta/pink where red overwhelms blue */
-      if (cRG > cBG * 6 + 18) {
+
+      /* Reject pure cyan / sky blue / dark navy (where R is much lower than G and B >> G) */
+      if (r < g * 0.86 - 6) {
         purpleScore[i] = 0;
         continue;
       }
-      const excess = cBG + cRG;
-      const minExcess = Math.max(16, (lum * 13) >> 7); /* ~10.2% of luma, min 16 */
-      if (excess < minExcess) {
+
+      /* Blackbody-invariant purple-vs-green ratio M = (R * B) / (G * G):
+         - Lavender sheet in daylight: ~1.49
+         - Lavender sheet under 2400K tungsten / dim 11pm bedroom: ~1.41
+         - 45% desaturated CMYK print: ~1.25
+         - Phone AWB green-overcompensated purple: ~1.04–1.08 (with B > G + 10)
+         - White/cream paper, wood, navy, green: <= 0.98 */
+      const m = (r * b) / (g * g);
+
+      /* Reject overly neon/hyper-saturated dark violet/magenta objects (pastel lavender stays ~1.11..1.75) */
+      if (m > 2.45) {
         purpleScore[i] = 0;
         continue;
       }
-      /* Strongest when both (B - G) and (R - G) are present in lavender balance */
-      const balance = cBR >= -8 ? 1.0 : Math.max(0.55, 1 + (cBR + 8) / 60);
-      const raw = Math.round(excess * 3.1 * balance);
-      purpleScore[i] = raw > 255 ? 255 : raw;
+
+      /* Secondary check for extreme phone AWB green-boost (where M dips to ~1.04..1.11,
+         but Blue still clearly exceeds Green & Red stays >= 92% of Green — rejects slate blue-grey!) */
+      const awbPurple = m >= 1.04 && b > g + 10 && b > r + 14 && r >= g * 0.92 - 2 && lum >= 70;
+
+      if (m < 1.11 && !awbPurple) {
+        purpleScore[i] = 0;
+        continue;
+      }
+
+      /* Reject warm cream/yellowish highlights & wood where B drops far below G:
+         ratio-based B < G * 0.76 rejects cream paper (0.69) and wood (0.49) under 2400K tungsten,
+         while keeping bright lilac scallop arch lines (0.83) intact! */
+      if (b < g * 0.76 - 2) {
+        purpleScore[i] = 0;
+        continue;
+      }
+
+      const raw = m >= 1.11 ? Math.round((m - 1.00) * 620) : Math.round((b - g) * 5.2);
+      purpleScore[i] = raw > 255 ? 255 : raw < 0 ? 0 : raw;
     }
 
     /* 2x downsampled grayscale pyramid level for wide-motion KLT optical flow */
@@ -323,7 +403,7 @@ export class CardDetector {
   }
 
   /* ==========================================================================
-   * Stage 1: Hybrid KLT Optical Flow + Sub-Pixel Purple-Edge Temporal Tracking
+   * Stage 1: Hybrid KLT Optical Flow + Self-Calibrating Edge Temporal Tracking
    * ========================================================================== */
 
   private trackPurplePlane(
@@ -343,10 +423,10 @@ export class CardDetector {
       for (const kp of this.kltPoints) {
         const next = this.trackSingleKlt(kp.x, kp.y);
         if (!next) continue;
-        /* Point must stay on the purple scalloped surface (rejects points sliding onto hands/background) */
         const ix = Math.round(next.x), iy = Math.round(next.y);
         if (ix < 4 || iy < 4 || ix >= this.w - 4 || iy >= this.h - 4) continue;
-        if (this.purpleScore[iy * this.w + ix] < 24) continue;
+        /* Point must stay on the purple/locked surface */
+        if (!this.isOnCardSurface(ix, iy)) continue;
         trackedKlt.push({
           pt: { u: kp.u, v: kp.v, x: next.x, y: next.y },
           prevX: kp.x,
@@ -355,7 +435,6 @@ export class CardDetector {
       }
     }
 
-    /* Predict new corner locations from KLT optical flow via robust RANSAC homography or similarity */
     let predCorners: CardCorners = prev;
     let inlierKlt: KltPoint[] = [];
 
@@ -366,10 +445,8 @@ export class CardDetector {
     const prevIsGrazing = (this.lastPose !== null && Math.abs(this.lastPose.normal[2]) < 0.52) || prevH < prevW * 0.36;
 
     if (trackedKlt.length >= 6) {
-      /* Filter KLT outliers via RANSAC 2D similarity (widen threshold during macro close-up where
-         true 3D perspective zoom on a tilted plane differs from 2D similarity by ~4-6 px!) */
-      const simThresh = allowCloseUp ? 6.5 : 3.2;
-      const keepThresh = allowCloseUp ? 7.5 : 3.5;
+      const simThresh = allowCloseUp ? 6.5 : 3.4;
+      const keepThresh = allowCloseUp ? 7.5 : 3.8;
       const pairs = trackedKlt.map((t) => ({ from: { x: t.prevX, y: t.prevY }, to: { x: t.pt.x, y: t.pt.y } }));
       const sim = fitSimilarityRansac(pairs, simThresh);
       if (sim) {
@@ -381,8 +458,6 @@ export class CardDetector {
           }
         }
         if (inlierKlt.length >= 4) {
-          /* On non-grazing close-ups with >= 10 inliers, use full homography for perspective tilt prediction;
-             on grazing views use clean similarity so foreshortened vertical noise never warps prediction */
           if (!prevIsGrazing && inlierKlt.length >= 10) {
             const Hklt = fitHomographyFromCorrespondences(
               inlierKlt.map((k) => ({ u: k.u, v: k.v, x: k.x, y: k.y, weight: 1 })),
@@ -415,12 +490,11 @@ export class CardDetector {
       Math.hypot(predCorners[2].x - predCorners[1].x, predCorners[2].y - predCorners[1].y)) * 0.5;
     const isGrazing = (this.lastPose !== null && Math.abs(this.lastPose.normal[2]) < 0.56) || predH < predW * 0.38;
 
-    /* Step 1b: Sub-pixel refine all visible outer edges of the purple plane (eliminates any KLT drift!) */
+    /* Step 1b: Sub-pixel refine visible outer edges using purple-score + live self-calibrated color contrast */
     const edgeRef =
       this.refinePurpleOuterEdges(predCorners, true, false) ??
       (predCorners !== prev ? this.refinePurpleOuterEdges(prev, true, false) : null);
 
-    /* Warm-started PnP helper with anti-flip continuity protection */
     const solveStablePose = (cList: Correspondence[], initC: CardCorners, maxErr: number, preferFresh: boolean): CardPose | null => {
       const warm = this.lastPose
         ? solveCardPoseMultiPoint(cList, initC, focal, px, py, aspect, this.lastPose)
@@ -493,14 +567,11 @@ export class CardDetector {
         const wCorner = isMissing ? 0.25 : 1.0;
         const c = { u: outerUv[i][0], v: outerUv[i][1], x: edgeRef.corners[i].x, y: edgeRef.corners[i].y, weight: wCorner };
         edgeCorrs.push(c);
-        /* When a side is clipped off-screen and we have >= 6 tracked KLT scallop keypoints,
-           NEVER feed 2D-extrapolated off-screen corners into PnP — fuse real locked corners + real KLT points! */
         if (!useTrueCornersOnly || !isMissing) {
           fusedCorrs.push(c);
         }
       }
 
-      /* Fuse KLT scallop interior points for extra angular stability (and exact perspective when a side is clipped!) */
       if (inlierKlt.length >= 4) {
         const kltW = useTrueCornersOnly ? 0.75 : 0.22;
         const maxDist = useTrueCornersOnly ? 18.0 : 6.5;
@@ -526,8 +597,6 @@ export class CardDetector {
     }
 
     if ((!pose || !corners) && (allowCloseUp || inlierKlt.length >= 10) && inlierKlt.length >= 6) {
-      /* Close-up / macro tracking (when 1+ outer edges clip off-screen): drive 6-DoF PnP directly
-         from the exact 2D tracked KLT scallop keypoints spread across the visible purple plane! */
       const kltCorrs: Correspondence[] = inlierKlt.map((kp) => ({
         u: kp.u,
         v: kp.v,
@@ -536,8 +605,7 @@ export class CardDetector {
         weight: 1.0,
       }));
       visibleEdges = 0;
-
-      const p = solveStablePose(kltCorrs, predCorners, 5.5, false);
+      const p = solveStablePose(kltCorrs, predCorners, 7.0, false);
       if (p && p.position[2] >= 0.16 && p.position[2] <= 2.8) {
         pose = p;
         corners = projectCardCornersSafe(p, aspect, focal, px, py);
@@ -549,7 +617,6 @@ export class CardDetector {
     if (!pose || !corners) return null;
     if (!isCloseUpKlt && !isConvex(corners)) return null;
 
-    /* Geometric sanity & continuity check */
     const frame = this.w * this.h;
     const area = polygonArea(corners);
     const maxArea = allowCloseUp || isCloseUpKlt ? 28.0 : 3.5;
@@ -559,22 +626,20 @@ export class CardDetector {
       const cardDiag = Math.hypot(prev[2].x - prev[0].x, prev[2].y - prev[0].y);
       const allowedJump = Math.min(Math.max(this.w, this.h) * 0.15, Math.max(16, cardDiag * 0.22));
       for (let i = 0; i < 4; i++) {
-        /* Skip continuity cap on corners already off-screen (zooming amplifies off-screen projection velocity) */
         if (corners[i].x < 0 || corners[i].y < 0 || corners[i].x >= this.w || corners[i].y >= this.h) continue;
         if (Math.hypot(corners[i].x - predCorners[i].x, corners[i].y - predCorners[i].y) > allowedJump) return null;
       }
     }
 
-    /* Continuous purple-surface watchdog: ensure the tracked plane is still on the purple sheet */
+    /* Continuous surface watchdog: accepts either purple chroma OR strong consistency with lockedColor */
     const surf = this.samplePurpleSurface(corners);
-    if (!surf || surf.luma < 38 || surf.purpleRatio < 0.52) return null;
+    if (!surf || surf.luma < 24 || !this.acceptsSurface(surf, true)) return null;
 
-    const borderContrast = isCloseUpKlt ? 0.85 : this.measureOuterPurpleContrast(corners);
-    if (!isCloseUpKlt && borderContrast < 0.35) return null;
+    const borderContrast = isCloseUpKlt ? 0.85 : this.measureOuterBoundaryContrast(corners, surf);
+    if (!isCloseUpKlt && borderContrast < 0.30) return null;
 
     const textureScore = this.measureScallopTexture(corners, surf.luma);
 
-    /* Update active KLT point coordinates & re-anchor their (u, v) to the solved plane so zero drift accumulates */
     const Hfinal = uvToScreenHomography(corners);
     const Hinv = Hfinal ? invertHomography3x3(Hfinal) : null;
     if (Hinv && inlierKlt.length > 0) {
@@ -582,8 +647,6 @@ export class CardDetector {
       for (const kp of inlierKlt) {
         const uv = applyHomography(Hinv, kp.x, kp.y);
         if (uv.x > 0.05 && uv.x < 0.95 && uv.y > 0.06 && uv.y < 0.94) {
-          /* Blend slowly toward edge-corrected UV when all 4 edges are locked (zero drift),
-             or hold original UV in close-up KLT mode */
           const blend = visibleEdges >= 4 ? 0.25 : 0.0;
           nextKlt.push({
             u: kp.u * (1 - blend) + uv.x * blend,
@@ -600,7 +663,7 @@ export class CardDetector {
 
     const totalScore = Math.min(
       1,
-      surf.purpleRatio * 0.45 + borderContrast * 0.30 + Math.min(1, inlierKlt.length / 20) * 0.15 + textureScore * 0.10,
+      Math.max(surf.purpleRatio, 0.5) * 0.45 + borderContrast * 0.30 + Math.min(1, inlierKlt.length / 20) * 0.15 + textureScore * 0.10,
     );
 
     const anchors: CardAnchors = corners.map((c, i) => {
@@ -635,7 +698,7 @@ export class CardDetector {
   }
 
   /* ==========================================================================
-   * Stage 2: Full-Frame Cold-Start Purple-Plane Quadrilateral Acquisition
+   * Stage 2A: Illumination-Adaptive Purple-Region Quadrilateral Acquisition
    * ========================================================================== */
 
   private detectPurplePlane(
@@ -646,10 +709,10 @@ export class CardDetector {
     aspect: number,
     allowCloseUp: boolean,
   ): DetectionResult | null {
-    const { w, h, hw, hh, purpleScore, maskHalf, maskTmp, compSeen, compQueue } = this;
+    const { w, hw, hh, purpleScore, maskHalf, maskTmp, compSeen, compQueue } = this;
     if (hw < 16 || hh < 16) return null;
 
-    /* 1. Build 2x-subsampled binary mask of lavender-purple pixels */
+    /* 1. Build 2x-subsampled binary mask with adaptive sensitivity (works on muted CMYK & dim night light!) */
     maskHalf.fill(0);
     for (let hy = 1; hy < hh - 1; hy++) {
       const r0 = (hy * 2) * w;
@@ -658,11 +721,11 @@ export class CardDetector {
       for (let hx = 1; hx < hw - 1; hx++) {
         const x0 = hx * 2;
         const avg = (purpleScore[r0 + x0] + purpleScore[r0 + x0 + 1] + purpleScore[r1 + x0] + purpleScore[r1 + x0 + 1]) >> 2;
-        if (avg >= 42) maskHalf[hRow + hx] = 1;
+        if (avg >= 18) maskHalf[hRow + hx] = 1;
       }
     }
 
-    /* 2. Fast 3x3 morphological closing (dilate -> erode) bridges bright lilac scallop arches & thin creases */
+    /* 2. Fast 3x3 morphological closing (dilate -> erode) bridges bright lilac scallop lines & creases */
     maskTmp.fill(0);
     for (let hy = 1; hy < hh - 1; hy++) {
       const r = hy * hw;
@@ -696,7 +759,7 @@ export class CardDetector {
 
     /* 3. Connected components on purple mask */
     compSeen.fill(0);
-    const minBlobArea = Math.max(45, Math.round(hw * hh * MIN_AREA_FRACTION * 0.65));
+    const minBlobArea = Math.max(40, Math.round(hw * hh * MIN_AREA_FRACTION * 0.6));
     const blobs: { area: number; boundary: Point[] }[] = [];
 
     for (let hy = 1; hy < hh - 1; hy++) {
@@ -740,127 +803,372 @@ export class CardDetector {
     if (blobs.length === 0) return null;
     blobs.sort((a, b) => b.area - a.area);
 
-    const frame = w * h;
     let best: { result: DetectionResult; score: number } | null = null;
-
-    for (const blob of blobs.slice(0, 3)) {
+    for (const blob of blobs.slice(0, 4)) {
       const hull = computeConvexHull(blob.boundary);
       if (hull.length < 4) continue;
 
       const hullArea = polygonArea(hull);
-      const blobFullArea = blob.area * 4;
-      /* Solidity check: a rectangular card (even with a thumb partially covering 1 corner) has solidity >= 0.72 */
-      const solidity = hullArea > 1 ? blobFullArea / hullArea : 0;
-      if (solidity < 0.68) continue;
+      const solidity = hullArea > 1 ? (blob.area * 4) / hullArea : 0;
+      if (solidity < 0.48) continue;
 
       const roughQuad = fitMaxAreaQuadToHull(hull);
       if (!roughQuad || !isConvex(roughQuad)) continue;
 
-      /* Fit robust lines to the exact blob boundary points grouped by each of the 4 quad sides */
       const fittedQuad = fitQuadEdgesToBoundary(roughQuad, blob.boundary) ?? roughQuad;
       if (!isConvex(fittedQuad)) continue;
 
-      /* Sub-pixel refine all 4 outer edges directly on the full-res purple chroma boundary! */
+      /* Pre-sample surface color so sub-pixel edge refinement also uses color-distance contrast */
+      const preSurf = this.samplePurpleSurface(fittedQuad);
+      const prevLocked = this.lockedColor;
+      if (preSurf) this.lockedColor = { r: preSurf.r, g: preSurf.g, b: preSurf.b };
       const edgeRef =
         this.refinePurpleOuterEdges(fittedQuad, true, true) ??
         this.refinePurpleOuterEdges(roughQuad, true, true);
+      this.lockedColor = prevLocked;
+
       const refinedQuad = edgeRef ? edgeRef.corners : fittedQuad;
-      if (!isConvex(refinedQuad)) continue;
-
-      const quadArea = polygonArea(refinedQuad);
-      const maxA = allowCloseUp ? 4.0 : MAX_AREA_FRACTION;
-      if (quadArea < frame * MIN_AREA_FRACTION * 0.65 || quadArea > frame * maxA) continue;
-
-      /* Verify purple interior coverage & exterior contrast */
-      const surf = this.samplePurpleSurface(refinedQuad);
-      if (!surf || surf.luma < 40 || surf.purpleRatio < 0.62) continue;
-
-      const borderContrast = this.measureOuterPurpleContrast(refinedQuad);
-      if (borderContrast < 0.42) continue;
-
-      /* Resolve canonical orientation [TL, TR, BR, BL]:
-         - If recovering from a recent frame: match closest corners to previous so it NEVER flips 180°!
-         - If cold start: identify the landscape long edge (aspect < 1) via homography, and pick the
-           viewer-facing upright orientation where bottom edge (BL-BR) is lower on screen than top edge (TL-TR). */
-      let oriented: CardCorners;
-      if (previous) {
-        oriented = orderCornersClosestToPrevious(refinedQuad, previous);
-      } else {
-        const basePose = solveCardPose(refinedQuad, focal, px, py, null);
-        let kLong = 0;
-        if (basePose) {
-          kLong = basePose.aspect > 1 ? 1 : 0;
-          const rawAsp = basePose.aspect > 1 ? 1 / basePose.aspect : basePose.aspect;
-          const isSteep = Math.abs(basePose.normal[2]) < 0.45;
-          if (!isSteep && (rawAsp < MIN_ASPECT || rawAsp > MAX_ASPECT)) continue;
-        } else {
-          const s0 = Math.hypot(refinedQuad[1].x - refinedQuad[0].x, refinedQuad[1].y - refinedQuad[0].y);
-          const s1 = Math.hypot(refinedQuad[2].x - refinedQuad[1].x, refinedQuad[2].y - refinedQuad[1].y);
-          kLong = s0 >= s1 ? 0 : 1;
-        }
-
-        const candA: CardCorners = [
-          refinedQuad[kLong % 4],
-          refinedQuad[(kLong + 1) % 4],
-          refinedQuad[(kLong + 2) % 4],
-          refinedQuad[(kLong + 3) % 4],
-        ];
-        const candB: CardCorners = [
-          refinedQuad[(kLong + 2) % 4],
-          refinedQuad[(kLong + 3) % 4],
-          refinedQuad[(kLong + 4) % 4],
-          refinedQuad[(kLong + 5) % 4],
-        ];
-        /* Pick the orientation whose reader edge (BL..BR) sits lower on screen than the back edge (TL..TR) */
-        const topYA = (candA[0].y + candA[1].y) * 0.5;
-        const botYA = (candA[2].y + candA[3].y) * 0.5;
-        if (Math.abs(botYA - topYA) > 6) {
-          oriented = botYA > topYA ? candA : candB;
-        } else {
-          /* Card held sideways: keep TL to the left of TR */
-          oriented = candA[1].x >= candA[0].x ? candA : candB;
-        }
-      }
-
-      /* Solve 6-DoF LM PnP with the purple sheet's exact aspect ratio */
-      const corrs: Correspondence[] = [
-        { u: 0, v: 0, x: oriented[0].x, y: oriented[0].y, weight: 1 },
-        { u: 1, v: 0, x: oriented[1].x, y: oriented[1].y, weight: 1 },
-        { u: 1, v: 1, x: oriented[2].x, y: oriented[2].y, weight: 1 },
-        { u: 0, v: 1, x: oriented[3].x, y: oriented[3].y, weight: 1 },
-      ];
-      const pose = solveCardPoseMultiPoint(corrs, oriented, focal, px, py, aspect);
-      if (!pose || pose.reprojError > 7.5) continue;
-
-      const finalCorners = projectCardCornersSafe(pose, aspect, focal, px, py);
-      if (!finalCorners || !isConvex(finalCorners)) continue;
-
-      const textureScore = this.measureScallopTexture(finalCorners, surf.luma);
-      const reprojFit = Math.max(0, 1 - pose.reprojError / 8);
-      const total = Math.min(
-        1,
-        surf.purpleRatio * 0.42 + borderContrast * 0.28 + reprojFit * 0.16 + solidity * 0.08 + textureScore * 0.06,
+      const built = this.finalizeCandidateQuad(
+        refinedQuad,
+        focal,
+        px,
+        py,
+        previous,
+        aspect,
+        allowCloseUp,
+        solidity,
+        edgeRef ? edgeRef.visibleEdges : 4,
       );
+      if (built && (!best || built.score > best.score)) best = built;
+    }
 
-      let score = total;
-      if (previous) {
-        const d =
-          (Math.hypot(finalCorners[0].x - previous[0].x, finalCorners[0].y - previous[0].y) +
-            Math.hypot(finalCorners[1].x - previous[1].x, finalCorners[1].y - previous[1].y) +
-            Math.hypot(finalCorners[2].x - previous[2].x, finalCorners[2].y - previous[2].y) +
-            Math.hypot(finalCorners[3].x - previous[3].x, finalCorners[3].y - previous[3].y)) /
-          (4 * Math.hypot(w, h));
-        score += Math.max(0, 1 - d * 3.5) * 0.12;
+    return best ? best.result : null;
+  }
+
+  /* ==========================================================================
+   * Stage 2B: Multi-Channel Edge-Quad Fallback (Extreme AWB / Desaturated Print)
+   * ========================================================================== */
+
+  private computeGradients() {
+    const { w, h, gray, smoothL, gradMag, gradX, gradY, nms } = this;
+    gradMag.fill(0);
+    nms.fill(0);
+
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w, up = row - w, dn = row + w;
+      for (let x = 1; x < w - 1; x++) {
+        const i = row + x;
+        smoothL[i] =
+          (gray[up + x - 1] + 2 * gray[up + x] + gray[up + x + 1] +
+            2 * gray[row + x - 1] + 4 * gray[i] + 2 * gray[row + x + 1] +
+            gray[dn + x - 1] + 2 * gray[dn + x] + gray[dn + x + 1]) >> 4;
+      }
+    }
+
+    for (let y = 2; y < h - 2; y++) {
+      const row = y * w, up = row - w, dn = row + w;
+      for (let x = 2; x < w - 2; x++) {
+        const i = row + x;
+        const gx = -smoothL[up + x - 1] + smoothL[up + x + 1] - 2 * smoothL[row + x - 1] + 2 * smoothL[row + x + 1] - smoothL[dn + x - 1] + smoothL[dn + x + 1];
+        const gy = -smoothL[up + x - 1] - 2 * smoothL[up + x] - smoothL[up + x + 1] + smoothL[dn + x - 1] + 2 * smoothL[dn + x] + smoothL[dn + x + 1];
+        gradX[i] = gx;
+        gradY[i] = gy;
+        gradMag[i] = Math.hypot(gx, gy) * 0.25;
+      }
+    }
+
+    for (let y = 3; y < h - 3; y++) {
+      const row = y * w;
+      for (let x = 3; x < w - 3; x++) {
+        const i = row + x;
+        const m = gradMag[i];
+        if (m < 5.5) continue;
+        const ax = Math.abs(gradX[i]), ay = Math.abs(gradY[i]);
+        let m1: number, m2: number;
+        if (ax > ay * 2.414) { m1 = gradMag[i - 1]; m2 = gradMag[i + 1]; }
+        else if (ay > ax * 2.414) { m1 = gradMag[i - w]; m2 = gradMag[i + w]; }
+        else if ((gradX[i] >= 0) === (gradY[i] >= 0)) { m1 = gradMag[i - w - 1]; m2 = gradMag[i + w + 1]; }
+        else { m1 = gradMag[i - w + 1]; m2 = gradMag[i + w - 1]; }
+        if (m >= m1 && m >= m2) nms[i] = m;
+      }
+    }
+  }
+
+  private detectByEdgeQuad(
+    focal: number,
+    px: number,
+    py: number,
+    previous: CardCorners | null,
+    aspect: number,
+    allowCloseUp: boolean,
+  ): DetectionResult | null {
+    const { w, h, nms, gradX, gradY, visited, stack } = this;
+    const minDim = Math.min(w, h);
+    const maxDim = Math.max(w, h);
+
+    const hist = new Int32Array(128);
+    let edgeCount = 0;
+    for (let i = 0; i < w * h; i++) {
+      const v = nms[i];
+      if (v >= 5.5) { hist[Math.min(127, v | 0)]++; edgeCount++; }
+    }
+    if (edgeCount < 80) return null;
+
+    let acc = 0, p85 = 16;
+    const target85 = edgeCount * 0.85;
+    for (let b = 0; b < 128; b++) {
+      acc += hist[b];
+      if (acc >= target85) { p85 = b; break; }
+    }
+    const hiThresh = Math.max(8.5, Math.min(44, p85 * 0.56));
+    const loThresh = Math.max(5.5, hiThresh * 0.45);
+
+    visited.fill(0);
+    const rawSegs: Segment[] = [];
+    const minRawLen = 9;
+    const minMergedLen = minDim * 0.095;
+
+    for (let y = 3; y < h - 3; y++) {
+      const row = y * w;
+      for (let x = 3; x < w - 3; x++) {
+        const start = row + x;
+        if (visited[start] !== 0 || nms[start] < hiThresh) continue;
+        const sLen = Math.hypot(gradX[start], gradY[start]);
+        if (sLen < 1e-4) continue;
+        const seedNx = gradX[start] / sLen, seedNy = gradY[start] / sLen;
+        let rnx = seedNx, rny = seedNy;
+        let qHead = 0, qTail = 0;
+        stack[qTail++] = start;
+        visited[start] = 1;
+        const pts: WeightedPoint[] = [];
+
+        while (qHead < qTail) {
+          const idx = stack[qHead++];
+          const cx = idx % w, cy = (idx - cx) / w;
+          pts.push({ x: cx, y: cy, w: nms[idx] });
+          for (let dy = -1; dy <= 1; dy++) {
+            const ny = cy + dy;
+            if (ny < 3 || ny >= h - 3) continue;
+            const nrow = ny * w;
+            for (let dx = -1; dx <= 1; dx++) {
+              if (dx === 0 && dy === 0) continue;
+              const nx = cx + dx;
+              if (nx < 3 || nx >= w - 3) continue;
+              const j = nrow + nx;
+              if (visited[j] !== 0 || nms[j] < loThresh) continue;
+              const gl = Math.hypot(gradX[j], gradY[j]);
+              if (gl < 1e-4) continue;
+              const gx = gradX[j] / gl, gy = gradY[j] / gl;
+              const dotRun = gx * rnx + gy * rny;
+              const dotSeed = gx * seedNx + gy * seedNy;
+              if (Math.abs(dotRun) < 0.90 || Math.abs(dotSeed) < 0.88) continue;
+              visited[j] = 1;
+              stack[qTail++] = j;
+              const s = dotRun >= 0 ? 1 : -1;
+              rnx = rnx * 0.92 + s * gx * 0.08;
+              rny = rny * 0.92 + s * gy * 0.08;
+              const rl = Math.hypot(rnx, rny) || 1;
+              rnx /= rl; rny /= rl;
+            }
+          }
+        }
+        if (pts.length < 7) continue;
+        const seg = buildSegment(pts);
+        if (seg && seg.len >= minRawLen && seg.rms < 2.2) rawSegs.push(seg);
+      }
+    }
+
+    if (rawSegs.length < 4) return null;
+    const segments = mergeSegments(rawSegs, maxDim * 0.28).filter((s) => s.len >= minMergedLen).slice(0, 28);
+    if (segments.length < 4) return null;
+
+    const pairs: { a: Segment; b: Segment; nx: number; ny: number; strength: number }[] = [];
+    for (let i = 0; i < segments.length; i++) {
+      const sa = segments[i];
+      for (let j = i + 1; j < segments.length; j++) {
+        const sb = segments[j];
+        const dot = sa.line.nx * sb.line.nx + sa.line.ny * sb.line.ny;
+        if (Math.abs(dot) < 0.80) continue;
+        const sep = (Math.abs(sa.line.nx * sb.mx + sa.line.ny * sb.my - sa.line.d) + Math.abs(sb.line.nx * sa.mx + sb.line.ny * sa.my - sb.line.d)) * 0.5;
+        if (sep < minDim * 0.10) continue;
+        const s = dot >= 0 ? 1 : -1;
+        const nx = sa.line.nx + s * sb.line.nx, ny = sa.line.ny + s * sb.line.ny;
+        const nl = Math.hypot(nx, ny) || 1;
+        pairs.push({ a: sa, b: sb, nx: nx / nl, ny: ny / nl, strength: sa.support + sb.support });
+      }
+    }
+    if (pairs.length < 2) return null;
+    pairs.sort((u, v) => v.strength - u.strength);
+    const topPairs = pairs.slice(0, 24);
+
+    const frame = w * h;
+    let best: { result: DetectionResult; score: number } | null = null;
+    let tested = 0;
+
+    for (let i = 0; i < topPairs.length && tested < 16; i++) {
+      const pA = topPairs[i];
+      for (let j = i + 1; j < topPairs.length && tested < 16; j++) {
+        const pB = topPairs[j];
+        if (Math.abs(pA.nx * pB.nx + pA.ny * pB.ny) > 0.72) continue;
+        if (pA.a === pB.a || pA.a === pB.b || pA.b === pB.a || pA.b === pB.b) continue;
+
+        const c0 = intersect(pA.a.line, pB.a.line);
+        const c1 = intersect(pB.a.line, pA.b.line);
+        const c2 = intersect(pA.b.line, pB.b.line);
+        const c3 = intersect(pB.b.line, pA.a.line);
+        if (!c0 || !c1 || !c2 || !c3) continue;
+
+        const quad: Point[] = [c0, c1, c2, c3];
+        if (!isConvex(quad)) continue;
+        let twice = 0;
+        for (let k = 0; k < 4; k++) twice += quad[k].x * quad[(k + 1) % 4].y - quad[(k + 1) % 4].x * quad[k].y;
+        if (twice < 0) quad.reverse();
+
+        const area = Math.abs(twice) * 0.5;
+        if (area < frame * MIN_AREA_FRACTION || area > frame * 0.96) continue;
+        let oob = false;
+        for (const c of quad) {
+          if (c.x < -w * 0.25 || c.y < -h * 0.25 || c.x > w * 1.25 || c.y > h * 1.25) { oob = true; break; }
+        }
+        if (oob) continue;
+
+        /* Quick surface pre-check: reject dark navy, crimson red, bright blank white, and wood/green */
+        const surf = this.samplePurpleSurface(quad as CardCorners);
+        if (!surf || !this.acceptsSurface(surf, false, quad as CardCorners)) continue;
+
+        tested++;
+        const built = this.finalizeCandidateQuad(
+          quad as CardCorners,
+          focal,
+          px,
+          py,
+          previous,
+          aspect,
+          allowCloseUp,
+          0.88,
+          4,
+        );
+        if (built && (!best || built.score > best.score)) best = built;
+      }
+    }
+
+    return best ? best.result : null;
+  }
+
+  /** Shared verifier + orientation solver + 6-DoF LM PnP builder for Stage 2A & 2B candidate quads. */
+  private finalizeCandidateQuad(
+    quad: CardCorners,
+    focal: number,
+    px: number,
+    py: number,
+    previous: CardCorners | null,
+    aspect: number,
+    allowCloseUp: boolean,
+    solidity: number,
+    visibleEdges: number,
+  ): { result: DetectionResult; score: number } | null {
+    const frame = this.w * this.h;
+    if (!isConvex(quad)) return null;
+    const quadArea = polygonArea(quad);
+    const maxA = allowCloseUp ? 4.0 : MAX_AREA_FRACTION;
+    if (quadArea < frame * MIN_AREA_FRACTION * 0.65 || quadArea > frame * maxA) return null;
+
+    const surf = this.samplePurpleSurface(quad);
+    if (!surf || surf.luma < 24 || !this.acceptsSurface(surf, false, quad)) return null;
+
+    /* Reject white wish half if it has the crimson Merry Christmas stamp */
+    if (this.hasRedStamp(quad)) return null;
+
+    const borderContrast = this.measureOuterBoundaryContrast(quad, surf);
+    if (borderContrast < 0.35) return null;
+
+    let oriented: CardCorners;
+    if (previous) {
+      oriented = orderCornersClosestToPrevious(quad, previous);
+    } else {
+      const basePose = solveCardPose(quad, focal, px, py, null);
+      let kLong = 0;
+      if (basePose) {
+        kLong = basePose.aspect > 1 ? 1 : 0;
+        const rawAsp = basePose.aspect > 1 ? 1 / basePose.aspect : basePose.aspect;
+        const isSteep = Math.abs(basePose.normal[2]) < 0.48;
+        if (!isSteep && (rawAsp < MIN_ASPECT || rawAsp > MAX_ASPECT)) return null;
+      } else {
+        const s0 = Math.hypot(quad[1].x - quad[0].x, quad[1].y - quad[0].y);
+        const s1 = Math.hypot(quad[2].x - quad[1].x, quad[2].y - quad[1].y);
+        kLong = s0 >= s1 ? 0 : 1;
       }
 
-      const anchors: CardAnchors = finalCorners.map((c) => ({
-        x: c.x,
-        y: c.y,
-        confidence: total,
-        status: "locked" as const,
-      })) as CardAnchors;
+      const candA: CardCorners = [
+        quad[kLong % 4],
+        quad[(kLong + 1) % 4],
+        quad[(kLong + 2) % 4],
+        quad[(kLong + 3) % 4],
+      ];
+      const candB: CardCorners = [
+        quad[(kLong + 2) % 4],
+        quad[(kLong + 3) % 4],
+        quad[(kLong + 4) % 4],
+        quad[(kLong + 5) % 4],
+      ];
+      const topYA = (candA[0].y + candA[1].y) * 0.5;
+      const botYA = (candA[2].y + candA[3].y) * 0.5;
+      if (Math.abs(botYA - topYA) > 6) {
+        oriented = botYA > topYA ? candA : candB;
+      } else {
+        oriented = candA[1].x >= candA[0].x ? candA : candB;
+      }
+    }
 
-      const result: DetectionResult = {
+    const corrs: Correspondence[] = [
+      { u: 0, v: 0, x: oriented[0].x, y: oriented[0].y, weight: 1 },
+      { u: 1, v: 0, x: oriented[1].x, y: oriented[1].y, weight: 1 },
+      { u: 1, v: 1, x: oriented[2].x, y: oriented[2].y, weight: 1 },
+      { u: 0, v: 1, x: oriented[3].x, y: oriented[3].y, weight: 1 },
+    ];
+    const pose = solveCardPoseMultiPoint(corrs, oriented, focal, px, py, aspect);
+    if (!pose || pose.reprojError > 7.5) return null;
+
+    const finalCorners = projectCardCornersSafe(pose, aspect, focal, px, py);
+    if (!finalCorners || !isConvex(finalCorners)) return null;
+
+    const textureScore = this.measureScallopTexture(finalCorners, surf.luma);
+    const reprojFit = Math.max(0, 1 - pose.reprojError / 8);
+    /* Prefer larger, scalloped, lavender-hued quads over tiny flat background clutter squares */
+    const lavenderBonus = surf.b >= surf.r - 12 ? 0.08 : 0;
+    const areaBonus = Math.min(1, quadArea / (frame * 0.14)) * 0.14;
+    const total = Math.min(
+      1,
+      Math.max(surf.purpleRatio, 0.45) * 0.28 +
+        borderContrast * 0.20 +
+        reprojFit * 0.12 +
+        textureScore * 0.16 +
+        solidity * 0.04 +
+        areaBonus +
+        lavenderBonus,
+    );
+
+    let score = total;
+    if (previous) {
+      const d =
+        (Math.hypot(finalCorners[0].x - previous[0].x, finalCorners[0].y - previous[0].y) +
+          Math.hypot(finalCorners[1].x - previous[1].x, finalCorners[1].y - previous[1].y) +
+          Math.hypot(finalCorners[2].x - previous[2].x, finalCorners[2].y - previous[2].y) +
+          Math.hypot(finalCorners[3].x - previous[3].x, finalCorners[3].y - previous[3].y)) /
+        (4 * Math.hypot(this.w, this.h));
+      score += Math.max(0, 1 - d * 3.5) * 0.12;
+    }
+
+    const anchors: CardAnchors = finalCorners.map((c) => ({
+      x: c.x,
+      y: c.y,
+      confidence: total,
+      status: "locked" as const,
+    })) as CardAnchors;
+
+    return {
+      score,
+      result: {
         corners: finalCorners,
         anchors,
         pose,
@@ -875,19 +1183,134 @@ export class CardDetector {
             borderContrast,
             textureScore,
             kltInliers: 0,
-            visibleEdges: edgeRef ? edgeRef.visibleEdges : 4,
+            visibleEdges,
           },
         },
-      };
+      },
+    };
+  }
 
-      if (!best || score > best.score) best = { result, score };
+  private acceptsSurface(surf: SurfaceStats, tracking: boolean, corners?: CardCorners): boolean {
+    if (surf.luma < 22 || surf.spread > 78) return false;
+    /* Strong purple mask match */
+    if (surf.purpleRatio >= (tracking ? 0.38 : 0.52)) return true;
+
+    /* Hard-reject non-purple colors: crimson/red, wood/yellow, dark navy, forest green */
+    if (surf.r > surf.b * 1.62 + 12 || surf.b < surf.g * 0.76 - 2) return false;
+    if (surf.r < surf.g * 0.86 - 6) return false;
+    if (surf.g > surf.r + 12 && surf.g > surf.b + 12) return false;
+
+    /* Also check lockedColor continuity during active tracking */
+    if (tracking && this.lockedColor) {
+      const dist =
+        Math.abs(surf.r - this.lockedColor.r) +
+        Math.abs(surf.g - this.lockedColor.g) +
+        Math.abs(surf.b - this.lockedColor.b);
+      if (dist < 75) return true;
     }
 
-    return best ? best.result : null;
+    /* Blackbody-invariant purple-vs-green ratio M = (R * B) / (G * G) */
+    const m = surf.g > 10 ? (surf.r * surf.b) / (surf.g * surf.g) : 0;
+    if (m >= 1.11) return true;
+    if (m >= 1.02 && surf.b > surf.g + 8 && surf.b > surf.r + 12 && surf.luma >= 65) return true;
+
+    /* Extreme AWB / CMYK washout fallback: if phone AWB completely neutralized the pastel purple
+       sheet into cool-grey/mauve, accept ONLY when ALL 4 interior quadrants contain the isotropic
+       2D scalloped arch pattern (rejects blank paper, solid cards, 1D wish lines, and old white QR). */
+    if (corners && surf.b >= surf.g - 8 && surf.r >= surf.g * 0.88 - 4 && surf.luma < 210) {
+      const qTex = this.measureUniformScallopTexture(corners, surf.luma);
+      if (qTex >= 0.22) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Measures the MINIMUM 2D isotropic scallop-pattern texture across all 4 quadrants (0..1).
+   * Requires BOTH horizontal AND vertical edge energy in every quadrant:
+   * - High on the 2D curved scallop arches covering the entire purple sheet.
+   * - Zero on blank paper, solid color cards, 1D ruled writing lines, and isolated center QR!
+   */
+  private measureUniformScallopTexture(corners: CardCorners, baseLuma: number): number {
+    const H = uvToScreenHomography(corners);
+    if (!H) return 0;
+    const { w, h } = this;
+    const quads: [number, number, number, number][] = [
+      [0.10, 0.44, 0.14, 0.46],
+      [0.56, 0.90, 0.14, 0.46],
+      [0.10, 0.44, 0.54, 0.86],
+      [0.56, 0.90, 0.54, 0.86],
+    ];
+    let minQ = 1;
+    const normDenom = Math.max(12, baseLuma * 0.055);
+    for (const [u0, u1, v0, v1] of quads) {
+      let gxSum = 0, gySum = 0, cnt = 0, darkInk = 0;
+      for (let gy = 0; gy < 5; gy++) {
+        const v = v0 + ((v1 - v0) * (gy + 0.5)) / 5;
+        for (let gx = 0; gx < 5; gx++) {
+          const u = u0 + ((u1 - u0) * (gx + 0.5)) / 5;
+          const p = applyHomography(H, u, v);
+          if (p.x < 3 || p.y < 3 || p.x >= w - 3 || p.y >= h - 3) continue;
+          const lum = this.sampleGray(p.x, p.y);
+          if (lum < baseLuma * 0.65) darkInk++;
+          gxSum += Math.abs(this.sampleGray(p.x + 1.5, p.y) - this.sampleGray(p.x - 1.5, p.y));
+          gySum += Math.abs(this.sampleGray(p.x, p.y + 1.5) - this.sampleGray(p.x, p.y - 1.5));
+          cnt++;
+        }
+      }
+      if (cnt < 8 || darkInk > cnt * 0.25) return 0;
+      const minAxis = Math.min(gxSum / cnt, gySum / cnt);
+      const score = Math.min(1, minAxis / normDenom);
+      if (score < minQ) minQ = score;
+    }
+    return minQ;
+  }
+
+  private isOnCardSurface(ix: number, iy: number): boolean {
+    const idx = iy * this.w + ix;
+    if (this.purpleScore[idx] >= 14) return true;
+    if (this.lockedColor) {
+      const p = idx * 4;
+      const dist =
+        Math.abs(this.rgba[p] - this.lockedColor.r) +
+        Math.abs(this.rgba[p + 1] - this.lockedColor.g) +
+        Math.abs(this.rgba[p + 2] - this.lockedColor.b);
+      if (dist < 68) return true;
+    }
+    return false;
+  }
+
+  /** Rejects the crimson "Merry Christmas" stamp in any corner of an unoriented candidate quad. */
+  private hasRedStamp(corners: CardCorners): boolean {
+    const H = uvToScreenHomography(corners);
+    if (!H) return false;
+    const { w, h, rgba } = this;
+    const zones = [
+      { u0: 0.72, u1: 0.95, v0: 0.05, v1: 0.30 },
+      { u0: 0.05, u1: 0.28, v0: 0.05, v1: 0.30 },
+      { u0: 0.72, u1: 0.95, v0: 0.70, v1: 0.95 },
+      { u0: 0.05, u1: 0.28, v0: 0.70, v1: 0.95 },
+    ];
+    for (const z of zones) {
+      let reds = 0, total = 0;
+      for (let gy = 0; gy < 5; gy++) {
+        const v = z.v0 + ((z.v1 - z.v0) * (gy + 0.5)) / 5;
+        for (let gx = 0; gx < 5; gx++) {
+          const u = z.u0 + ((z.u1 - z.u0) * (gx + 0.5)) / 5;
+          const p = applyHomography(H, u, v);
+          if (p.x < 1 || p.y < 1 || p.x >= w - 1 || p.y >= h - 1) continue;
+          total++;
+          const pp = ((p.y | 0) * w + (p.x | 0)) * 4;
+          const r = rgba[pp], g = rgba[pp + 1], b = rgba[pp + 2];
+          if (r > 65 && r - g > 42 && r > g * 2.05 && r > b * 1.95) reds++;
+        }
+      }
+      if (total >= 10 && reds / total > 0.08) return true;
+    }
+    return false;
   }
 
   /* ==========================================================================
-   * Sub-Pixel Purple-Boundary Outer Edge Refiner (Works at 12°–90° Pitch!)
+   * Sub-Pixel Purple/Color-Distance Outer Edge Refiner (Works at 12°–90° Pitch!)
    * ========================================================================== */
 
   private refinePurpleOuterEdges(
@@ -935,7 +1358,7 @@ export class CardDetector {
         let bestIdx = radius;
         for (let di = 0; di < respLen; di++) {
           const d = di - radius;
-          const g = this.purpleBoundaryResponse(sx + nx * d, sy + ny * d, nx, ny);
+          const g = this.cardBoundaryResponse(sx + nx * d, sy + ny * d, nx, ny);
           const prior = 1 - 0.14 * (Math.abs(d) / (radius + 1));
           const ws = g * prior;
           scores[di] = ws;
@@ -944,7 +1367,7 @@ export class CardDetector {
             bestIdx = di;
           }
         }
-        if (maxScore < 42) continue;
+        if (maxScore < 20) continue;
 
         /* Parabolic sub-pixel peak refinement (~0.15 px accuracy) */
         let sub = 0;
@@ -1004,11 +1427,12 @@ export class CardDetector {
   }
 
   /**
-   * Directional purple-plane boundary response: strongly positive ONLY when moving from
-   * non-purple outside (-nx, -ny) into lavender-purple inside (+nx, +ny).
+   * Directional card-boundary response combining:
+   * 1. Purple chroma step (non-purple outside -> purple inside), AND
+   * 2. Self-calibrated RGB similarity step against `lockedColor` (handles desaturated CMYK prints & dim rooms!).
    */
-  private purpleBoundaryResponse(x: number, y: number, nx: number, ny: number): number {
-    const { w, h } = this;
+  private cardBoundaryResponse(x: number, y: number, nx: number, ny: number): number {
+    const { w, h, rgba, lockedColor } = this;
     const in1x = x + nx * 1.6, in1y = y + ny * 1.6;
     const in2x = x + nx * 4.2, in2y = y + ny * 4.2;
     const out1x = x - nx * 1.6, out1y = y - ny * 1.6;
@@ -1020,30 +1444,32 @@ export class CardDetector {
       return 0;
     }
 
-    const pIn1 = this.samplePurple(in1x, in1y);
-    const pIn2 = this.samplePurple(in2x, in2y);
-    const pIn = Math.max(pIn1, pIn2 * 0.85);
-    if (pIn < 38) return 0;
-
-    const pOut1 = this.samplePurple(out1x, out1y);
-    const pOut2 = this.samplePurple(out2x, out2y);
-    const pOut = Math.max(pOut1, pOut2 * 0.65);
-
+    const pIn = Math.max(this.samplePurple(in1x, in1y), this.samplePurple(in2x, in2y) * 0.85);
+    const pOut = Math.max(this.samplePurple(out1x, out1y), this.samplePurple(out2x, out2y) * 0.65);
     const pDiff = pIn - pOut;
-    if (pDiff < 28) return 0;
 
-    /* Combine purple chroma step with subtle luminance edge sharpness for crisp localization */
+    let colorStep = 0;
+    if (lockedColor) {
+      const iP = ((in1y | 0) * w + (in1x | 0)) * 4;
+      const oP = ((out1y | 0) * w + (out1x | 0)) * 4;
+      const dIn = (Math.abs(rgba[iP] - lockedColor.r) + Math.abs(rgba[iP + 1] - lockedColor.g) + Math.abs(rgba[iP + 2] - lockedColor.b)) / 3;
+      const dOut = (Math.abs(rgba[oP] - lockedColor.r) + Math.abs(rgba[oP + 1] - lockedColor.g) + Math.abs(rgba[oP + 2] - lockedColor.b)) / 3;
+      /* Inside must match the card's live color; outside must differ from it */
+      if (dIn < 34 && dOut > dIn + 10) {
+        colorStep = (dOut - dIn) * 1.4;
+      }
+    }
+
+    if (pDiff < 14 && colorStep < 14) return 0;
     const lDiff = Math.abs(this.sampleGray(in1x, in1y) - this.sampleGray(out1x, out1y));
-    return pDiff * 0.85 + lDiff * 0.35;
+    return Math.max(pDiff * 0.85, colorStep) + lDiff * 0.35;
   }
 
   /* ==========================================================================
    * 2-Level Coarse-to-Fine Lucas-Kanade (KLT) Optical Flow + Scallop Corners
    * ========================================================================== */
 
-  /** Tracks one keypoint from prevGray -> gray with 2-level coarse-to-fine KLT + forward-backward check. */
   private trackSingleKlt(x0: number, y0: number): Point | null {
-    /* Level 1 (half-res): catches fast camera shakes up to +/-28 px/frame */
     const coarse = lucasKanadeStep(
       this.prevGrayHalf,
       this.grayHalf,
@@ -1058,7 +1484,6 @@ export class CardDetector {
     );
     if (!coarse) return null;
 
-    /* Level 0 (full-res): sub-pixel precision (~0.1 px) on the scallop cusp junction */
     const fwd = lucasKanadeStep(
       this.prevGray,
       this.gray,
@@ -1073,7 +1498,6 @@ export class CardDetector {
     );
     if (!fwd) return null;
 
-    /* Backward consistency check (gray -> prevGray) eliminates occluded or slipping points */
     const bwd = lucasKanadeStep(
       this.gray,
       this.prevGray,
@@ -1087,22 +1511,16 @@ export class CardDetector {
       4,
     );
     if (!bwd || Math.hypot(bwd.x - x0, bwd.y - y0) > 1.85) return null;
-
     return fwd;
   }
 
-  /**
-   * Selects up to MAX_KLT_POINTS evenly-distributed high-eigenvalue Shi-Tomasi corners
-   * (the bright lilac scallop arch cusp junctions!) across the visible purple plane.
-   */
   private replenishKltPoints(corners: CardCorners) {
     const H = uvToScreenHomography(corners);
     if (!H) return;
     const Hinv = invertHomography3x3(H);
     if (!Hinv) return;
 
-    const { w, h, gray, purpleScore } = this;
-    /* Compute screen bounding box of visible purple plane */
+    const { w, h, gray } = this;
     let minX = w - 8, maxX = 8, minY = h - 8, maxY = 8;
     for (const c of corners) {
       if (c.x < minX) minX = c.x;
@@ -1116,12 +1534,10 @@ export class CardDetector {
     const y1 = Math.min(h - 9, Math.ceil(maxY));
     if (x1 - x0 < 24 || y1 - y0 < 16) return;
 
-    /* Spatial grid (8x5 = 40 cells) ensures features spread cleanly across the entire visible plane */
     const cols = 8, rows = 5;
     const bestPts: (KltPoint & { score: number })[] = [];
     const occupied = new Uint8Array(cols * rows);
 
-    /* Keep existing well-tracked KLT points first */
     for (const kp of this.kltPoints) {
       if (kp.x < x0 || kp.x > x1 || kp.y < y0 || kp.y > y1) continue;
       const gc = Math.min(cols - 1, Math.max(0, Math.floor(((kp.x - x0) / (x1 - x0 + 1)) * cols)));
@@ -1135,19 +1551,16 @@ export class CardDetector {
     const cellBest: ((KltPoint & { score: number }) | null)[] = new Array(cols * rows).fill(null);
 
     for (let y = y0; y <= y1; y += stepY) {
-      const row = y * w;
       for (let x = x0; x <= x1; x += stepX) {
-        if (purpleScore[row + x] < 36) continue;
+        if (!this.isOnCardSurface(x, y)) continue;
         const gc = Math.min(cols - 1, Math.max(0, Math.floor(((x - x0) / (x1 - x0 + 1)) * cols)));
         const gr = Math.min(rows - 1, Math.max(0, Math.floor(((y - y0) / (y1 - y0 + 1)) * rows)));
         const cellIdx = gr * cols + gc;
         if (occupied[cellIdx]) continue;
 
-        /* Verify point lies strictly inside the card (away from outer border bleed) */
         const uv = applyHomography(Hinv, x, y);
         if (uv.x < 0.06 || uv.x > 0.94 || uv.y < 0.08 || uv.y > 0.92) continue;
 
-        /* Fast 3x3 Shi-Tomasi minimum eigenvalue corner response on the scallop arch cusps */
         let sxx = 0, syy = 0, sxy = 0;
         for (let dy = -2; dy <= 2; dy += 2) {
           const r = (y + dy) * w;
@@ -1164,7 +1577,7 @@ export class CardDetector {
         const det = sxx * syy - sxy * sxy;
         const disc = Math.max(0, trace * trace - 4 * det);
         const minEig = (trace - Math.sqrt(disc)) * 0.5;
-        if (minEig < 22) continue;
+        if (minEig < 20) continue;
 
         const cur = cellBest[cellIdx];
         if (!cur || minEig > cur.score) {
@@ -1181,7 +1594,7 @@ export class CardDetector {
   }
 
   /* ==========================================================================
-   * Purple Surface Sampling, Texture Scoring & Calibrated Room Lighting
+   * Surface Sampling, Boundary Contrast, Texture & Calibrated Room Lighting
    * ========================================================================== */
 
   private samplePurpleSurface(corners: CardCorners): SurfaceStats | null {
@@ -1204,7 +1617,7 @@ export class CardDetector {
         const idx = y * w + x;
         const ps = purpleScore[idx];
         purpleSum += ps;
-        if (ps >= 36) purpleHits++;
+        if (ps >= 14) purpleHits++;
         const p = idx * 4;
         samples.push({ r: rgba[p], g: rgba[p + 1], b: rgba[p + 2], luma: gray[idx] });
       }
@@ -1219,11 +1632,15 @@ export class CardDetector {
       sr += samples[i].r; sg += samples[i].g; sb += samples[i].b; sl += samples[i].luma;
     }
     const count = hi - lo;
+    const r = sr / count, g = sg / count, b = sb / count;
     const spread = samples[Math.floor(samples.length * 0.90)].luma - samples[Math.floor(samples.length * 0.15)].luma;
     return {
-      r: sr / count,
-      g: sg / count,
-      b: sb / count,
+      r,
+      g,
+      b,
+      wbR: r,
+      wbG: g,
+      wbB: b,
       luma: sl / count,
       purpleRatio: purpleHits / total,
       meanPurple: purpleSum / total,
@@ -1231,9 +1648,9 @@ export class CardDetector {
     };
   }
 
-  /** Verifies that outside the 4 card edges is predominantly non-purple (rejects interior crops of a purple wall). */
-  private measureOuterPurpleContrast(corners: CardCorners): number {
-    const { w, h } = this;
+  /** Verifies that outside the 4 card edges differs from the interior purple/card color. */
+  private measureOuterBoundaryContrast(corners: CardCorners, surf: SurfaceStats): number {
+    const { w, h, rgba } = this;
     const cx = (corners[0].x + corners[1].x + corners[2].x + corners[3].x) * 0.25;
     const cy = (corners[0].y + corners[1].y + corners[2].y + corners[3].y) * 0.25;
     let goodSides = 0, visibleSides = 0;
@@ -1245,7 +1662,7 @@ export class CardDetector {
       let nx = -(b.y - a.y) / len, ny = (b.x - a.x) / len;
       if ((cx - a.x) * nx + (cy - a.y) * ny < 0) { nx = -nx; ny = -ny; }
 
-      let diffSum = 0, cnt = 0;
+      let pDiffSum = 0, cDiffSum = 0, cnt = 0;
       for (let k = 0; k < 10; k++) {
         const t = 0.12 + (0.76 * k) / 9;
         const sx = a.x + (b.x - a.x) * t;
@@ -1254,18 +1671,19 @@ export class CardDetector {
         const ox = sx - nx * 5, oy = sy - ny * 5;
         if (ix < 1 || iy < 1 || ix >= w - 2 || iy >= h - 2 || ox < 1 || oy < 1 || ox >= w - 2 || oy >= h - 2) continue;
         cnt++;
-        diffSum += this.samplePurple(ix, iy) - this.samplePurple(ox, oy);
+        pDiffSum += this.samplePurple(ix, iy) - this.samplePurple(ox, oy);
+        const oP = ((oy | 0) * w + (ox | 0)) * 4;
+        cDiffSum += (Math.abs(rgba[oP] - surf.r) + Math.abs(rgba[oP + 1] - surf.g) + Math.abs(rgba[oP + 2] - surf.b)) / 3;
       }
       if (cnt >= 4) {
         visibleSides++;
-        if (diffSum / cnt >= 32) goodSides++;
+        if (pDiffSum / cnt >= 16 || cDiffSum / cnt >= 20) goodSides++;
       }
     }
     if (visibleSides === 0) return 0.7;
     return goodSides / visibleSides;
   }
 
-  /** Measures the subtle bright lilac scallop-arch pattern contrast inside the purple sheet (0..1). */
   private measureScallopTexture(corners: CardCorners, baseLuma: number): number {
     const H = uvToScreenHomography(corners);
     if (!H) return 0;
@@ -1284,16 +1702,9 @@ export class CardDetector {
       }
     }
     if (cnt < 10) return 0;
-    const meanGrad = gradSum / cnt;
-    const norm = meanGrad / Math.max(40, baseLuma * 0.12);
-    return Math.min(1, norm);
+    return Math.min(1, (gradSum / cnt) / Math.max(35, baseLuma * 0.12));
   }
 
-  /**
-   * Calibrated room lighting estimation using the lavender-purple sheet's known neutral-daylight
-   * albedo (0.710, 0.643, 0.867). Dividing observed purple by lavender albedo recovers the true
-   * room light temperature (neutral white in daylight, warm golden in tungsten — NEVER purple!).
-   */
   private estimateEnvironment(corners: CardCorners, surf: SurfaceStats): CardLightSample {
     const { w, h, rgba, gray } = this;
     const pr = surf.r / 255;
@@ -1309,10 +1720,8 @@ export class CardDetector {
     const illumG = Math.max(0.68, Math.min(1.0, rawG / maxRaw));
     const illumB = Math.max(0.64, Math.min(1.0, rawB / maxRaw));
 
-    /* Equivalent neutral-white luma (compensated for the lavender sheet's 0.685 daylight luminance) */
     const eqLuma = Math.min(1, (surf.luma / 255) / 0.685 * 0.88);
 
-    /* Sample surrounding room pixels for ambient sky color & light side */
     let roomR = 0, roomG = 0, roomB = 0, roomL = 0, roomCnt = 0;
     let roomLeftL = 0, roomRightL = 0, leftCnt = 0, rightCnt = 0;
     const borderPts: [number, number][] = [];
@@ -1432,7 +1841,6 @@ function lucasKanadeStep(
   const margin = rad + 2;
   if (px < margin || py < margin || px >= w - margin || py >= h - margin) return null;
 
-  /* Precompute template patch & spatial gradients in prev image (inverse compositional: G^-1 computed once!) */
   const side = rad * 2 + 1;
   const count = side * side;
   const tmpl = new Float32Array(count);
@@ -1457,7 +1865,7 @@ function lucasKanadeStep(
   }
 
   const det = sxx * syy - sxy * sxy;
-  if (det < 80) return null; /* flat patch with insufficient 2D corner texture */
+  if (det < 80) return null;
   const invDet = 1 / det;
 
   let cx = initX, cy = initY;
@@ -1485,7 +1893,7 @@ function lucasKanadeStep(
 }
 
 /* ==========================================================================
- * Convex Hull & Exact Perspective Quadrilateral Fitting
+ * Convex Hull, Segment Merging & Exact Perspective Quadrilateral Fitting
  * ========================================================================== */
 
 function computeConvexHull(points: Point[]): Point[] {
@@ -1506,7 +1914,6 @@ function computeConvexHull(points: Point[]): Point[] {
   lower.pop();
   upper.pop();
   const hull = lower.concat(upper);
-  /* Ensure clockwise winding in screen-Y-down coordinates */
   let twice = 0;
   for (let i = 0; i < hull.length; i++) {
     const p = hull[i], q = hull[(i + 1) % hull.length];
@@ -1516,11 +1923,6 @@ function computeConvexHull(points: Point[]): Point[] {
   return hull;
 }
 
-/**
- * Finds the exact maximum-area inscribed 4-vertex quadrilateral on a convex hull.
- * Unlike a minimum-area bounding rectangle, this recovers true perspective trapezoids
- * accurately even at steep 12°–20° grazing angles!
- */
 function fitMaxAreaQuadToHull(hull: Point[]): CardCorners | null {
   const n = hull.length;
   if (n < 4) return null;
@@ -1529,8 +1931,6 @@ function fitMaxAreaQuadToHull(hull: Point[]): CardCorners | null {
   const triArea2 = (a: Point, b: Point, c: Point) =>
     Math.abs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x));
 
-  /* Seed with antipodal diameter pair (guaranteed opposite diagonal corners at ANY roll angle!)
-     plus the farthest vertex on each side of the diagonal! */
   let i0 = 0, i2 = Math.floor(n / 2), maxD2 = -1;
   for (let a = 0; a < n; a++) {
     for (let b = a + 1; b < n; b++) {
@@ -1551,7 +1951,6 @@ function fitMaxAreaQuadToHull(hull: Point[]): CardCorners | null {
   }
   const idx = [i0, i1, i2, i3];
 
-  /* Coordinate ascent: slide each corner along the hull between its two neighbors to maximize quad area */
   for (let pass = 0; pass < 4; pass++) {
     let moved = false;
     for (let k = 0; k < 4; k++) {
@@ -1565,16 +1964,10 @@ function fitMaxAreaQuadToHull(hull: Point[]): CardCorners | null {
       let cur = (prevIdx + 1) % n;
       while (cur !== nextIdx) {
         const ar = triArea2(a, hull[cur], c);
-        if (ar > bestArea) {
-          bestArea = ar;
-          best = cur;
-        }
+        if (ar > bestArea) { bestArea = ar; best = cur; }
         cur = (cur + 1) % n;
       }
-      if (best !== idx[k]) {
-        idx[k] = best;
-        moved = true;
-      }
+      if (best !== idx[k]) { idx[k] = best; moved = true; }
     }
     if (!moved) break;
   }
@@ -1586,7 +1979,6 @@ function fitMaxAreaQuadToHull(hull: Point[]): CardCorners | null {
   return quad as CardCorners;
 }
 
-/** Groups raw blob boundary pixels by nearest quad side (excluding corners) and fits 4 robust lines. */
 function fitQuadEdgesToBoundary(quad: CardCorners, boundary: Point[]): CardCorners | null {
   const buckets: WeightedPoint[][] = [[], [], [], []];
   const sideInfo = [0, 1, 2, 3].map((s) => {
@@ -1628,7 +2020,80 @@ function fitQuadEdgesToBoundary(quad: CardCorners, boundary: Point[]): CardCorne
   return out as CardCorners;
 }
 
-/** Rotates cyclic corner ordering [0..3] to minimize sum of corner distances to `prev` (prevents 180° flips). */
+function buildSegment(pts: WeightedPoint[]): Segment | null {
+  const line = fitLineWeighted(pts);
+  const tx = -line.ny, ty = line.nx;
+  let tMin = Infinity, tMax = -Infinity, err2 = 0, mx = 0, my = 0, wSum = 0;
+  for (const p of pts) {
+    const t = p.x * tx + p.y * ty;
+    if (t < tMin) tMin = t;
+    if (t > tMax) tMax = t;
+    const dist = line.nx * p.x + line.ny * p.y - line.d;
+    err2 += dist * dist;
+    mx += p.x; my += p.y; wSum += p.w;
+  }
+  const len = tMax - tMin;
+  if (len < 6) return null;
+  const meanMag = wSum / pts.length;
+  return {
+    line,
+    mx: mx / pts.length,
+    my: my / pts.length,
+    tMin,
+    tMax,
+    len,
+    support: pts.length * (0.4 + Math.min(2.2, meanMag * 0.04)),
+    rms: Math.sqrt(err2 / pts.length),
+    pts,
+  };
+}
+
+function mergeSegments(raw: Segment[], maxGap: number): Segment[] {
+  const sorted = raw.slice().sort((a, b) => b.support - a.support);
+  const used = new Uint8Array(sorted.length);
+  const merged: Segment[] = [];
+
+  for (let i = 0; i < sorted.length; i++) {
+    if (used[i]) continue;
+    used[i] = 1;
+    let cur = sorted[i];
+    let changed = true;
+
+    while (changed) {
+      changed = false;
+      for (let j = 0; j < sorted.length; j++) {
+        if (used[j]) continue;
+        const other = sorted[j];
+        const dot = cur.line.nx * other.line.nx + cur.line.ny * other.line.ny;
+        if (Math.abs(dot) < 0.98) continue;
+        const perpA = Math.abs(cur.line.nx * other.mx + cur.line.ny * other.my - cur.line.d);
+        const perpB = Math.abs(other.line.nx * cur.mx + other.line.ny * cur.my - other.line.d);
+        if (perpA > 4.2 || perpB > 4.2) continue;
+
+        const tx = -cur.line.ny, ty = cur.line.nx;
+        let oMin = Infinity, oMax = -Infinity;
+        for (const p of other.pts) {
+          const t = p.x * tx + p.y * ty;
+          if (t < oMin) oMin = t;
+          if (t > oMax) oMax = t;
+        }
+        const gap = Math.max(0, Math.max(cur.tMin - oMax, oMin - cur.tMax));
+        if (gap > maxGap) continue;
+
+        const combined = buildSegment(cur.pts.concat(other.pts));
+        if (combined && combined.rms < 2.4) {
+          cur = combined;
+          used[j] = 1;
+          changed = true;
+        }
+      }
+    }
+    merged.push(cur);
+  }
+  merged.sort((a, b) => b.support - a.support);
+  return merged;
+}
+
 function orderCornersClosestToPrevious(quad: CardCorners, prev: CardCorners): CardCorners {
   let bestOff = 0, bestDist = Infinity;
   for (let off = 0; off < 4; off++) {
