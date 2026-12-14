@@ -114,7 +114,8 @@ const DELAY_STEP = 20;
 const DELAY_COUNT = 16; /* -40 .. 260 ms */
 
 /* a sighting this far from the running estimate is taken for a one-picture glitch unless it repeats */
-const GLITCH_ANGLE = 0.21;
+const GLITCH_ANGLE = 0.18;
+const GLITCH_POS = 0.16;
 const GLITCH_FRAMES = 3;
 /* a steady disagreement of this size (the card itself is being moved) makes the averaging 2x faster */
 const FOLLOW_ANGLE = 0.025;
@@ -181,7 +182,8 @@ export class WorldLock {
   /**
    * Takes in one sighting of the card and writes the pose to draw for that picture.
    * `frameTime` is the picture's timestamp (ms, performance.now() clock), `dt` the seconds since the
-   * previous picture, `seenPos`/`seenQuat` the card relative to the camera as the tracker measured it.
+   * previous picture, `seenPos`/`seenQuat` the card relative to the camera as the tracker measured it,
+   * and `facing` = |normal.z| in [0..1] (lower on grazing angles, where camera PnP is noisier than gyro).
    * Returns false, leaving the outputs untouched, when there is no gyroscope reading for that instant.
    */
   update(
@@ -191,8 +193,10 @@ export class WorldLock {
     seenQuat: THREE.Quaternion,
     outPos: THREE.Vector3,
     outQuat: THREE.Quaternion,
+    facing = 1,
   ): boolean {
-    this.calibrate(frameTime, dt, seenQuat);
+    /* On steep grazing angles (<28° pitch) raw PnP pitch jitter would corrupt latency calibration */
+    if (facing >= 0.45) this.calibrate(frameTime, dt, seenQuat);
     if (!this.history.sample(frameTime - this.delayMs, phone)) return false;
 
     measuredQuat.copy(phone).multiply(seenQuat);
@@ -204,34 +208,45 @@ export class WorldLock {
       this.prevRawOffset.copy(measuredPos);
       this.hasPose = true;
     } else {
-      /* rotation: how far this sighting is from the running estimate, as a small rotation vector */
+      /* On low grazing angles (|normal.z| < 0.52), camera pitch is much noisier than the phone's gyro:
+         lean more heavily on the gyro to hold the card plane rock-solid and never blame the gyro for PnP jitter. */
+      const grazingBoost = facing < 0.52 ? 1 + (0.52 - facing) * 4.5 : 1;
+
+      /* rotation + position glitch check against running room estimate */
       delta.copy(this.cardInRoom).invert().multiply(measuredQuat);
       if (delta.w < 0) delta.set(-delta.x, -delta.y, -delta.z, -delta.w);
       const sinHalf = Math.hypot(delta.x, delta.y, delta.z);
       const angle = 2 * Math.atan2(sinHalf, delta.w);
-      const glitch = angle > GLITCH_ANGLE && this.glitches < GLITCH_FRAMES;
-      this.glitches = angle > GLITCH_ANGLE ? this.glitches + 1 : 0;
+      const posJump = measuredPos.distanceTo(this.offsetInRoom);
+
+      const isSpike = angle > GLITCH_ANGLE || posJump > GLITCH_POS;
+      const glitch = isSpike && this.glitches < GLITCH_FRAMES;
+      this.glitches = isSpike ? this.glitches + 1 : 0;
 
       if (!glitch) {
         const k = sinHalf > 1e-9 ? angle / sinHalf : 2;
         rotVec.set(delta.x * k, delta.y * k, delta.z * k);
         /* noise averages out of this; a card that is really being turned leaves a steady remainder */
-        this.disagreement.lerp(rotVec, 1 - Math.exp(-dt / 0.12));
+        this.disagreement.lerp(rotVec, 1 - Math.exp(-dt / 0.14));
         const steady = this.disagreement.length() / FOLLOW_ANGLE;
-        const smoothing = this.options.rotSmoothing / (1 + steady * steady);
+        const smoothing = (this.options.rotSmoothing * grazingBoost) / (1 + steady * steady);
         this.cardInRoom.slerp(measuredQuat, 1 - Math.exp(-dt / Math.max(0.015, smoothing)));
 
-        const angleDeg = THREE.MathUtils.radToDeg(angle);
-        this.residualDeg += (angleDeg - this.residualDeg) * (1 - Math.exp(-dt / 1.0));
-        this.unhealthySeconds = this.residualDeg > 6 ? this.unhealthySeconds + dt : Math.max(0, this.unhealthySeconds - dt);
-      }
+        /* only evaluate gyro health on clear, non-grazing sightings where visual PnP is accurate */
+        if (facing >= 0.48) {
+          const angleDeg = THREE.MathUtils.radToDeg(angle);
+          this.residualDeg += (angleDeg - this.residualDeg) * (1 - Math.exp(-dt / 1.0));
+          this.unhealthySeconds = this.residualDeg > 6 ? this.unhealthySeconds + dt : Math.max(0, this.unhealthySeconds - dt);
+        }
 
-      /* position: One-Euro filter in room coordinates, where turning the phone changes nothing */
-      rawVel.subVectors(measuredPos, this.prevRawOffset).multiplyScalar(1 / Math.max(0.008, dt));
-      this.offsetVel.lerp(rawVel, oneEuroAlpha(1.5, dt));
-      const cutoff = this.options.posMinCutoff + this.options.posBeta * this.offsetVel.length();
-      this.offsetInRoom.lerp(measuredPos, oneEuroAlpha(cutoff, dt));
-      this.prevRawOffset.copy(measuredPos);
+        /* position: One-Euro filter in room coordinates (skipped on glitch frames so depth never hops!) */
+        rawVel.subVectors(measuredPos, this.prevRawOffset).multiplyScalar(1 / Math.max(0.008, dt));
+        this.offsetVel.lerp(rawVel, oneEuroAlpha(1.5, dt));
+        const posMin = this.options.posMinCutoff / Math.sqrt(grazingBoost);
+        const cutoff = posMin + (this.options.posBeta / Math.sqrt(grazingBoost)) * this.offsetVel.length();
+        this.offsetInRoom.lerp(measuredPos, oneEuroAlpha(cutoff, dt));
+        this.prevRawOffset.copy(measuredPos);
+      }
     }
 
     this.write(outPos, outQuat);

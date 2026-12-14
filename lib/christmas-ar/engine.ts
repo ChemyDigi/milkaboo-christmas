@@ -563,6 +563,7 @@ export class ArEngine {
     if (!this.locked && this.world && !this.world.degraded) {
       const frameDt = THREE.MathUtils.clamp((this.frameTime - this.lastWorldFrameTime) / 1000, 0.005, 0.1);
       this.lastWorldFrameTime = this.frameTime;
+      const facing = Math.abs(pose.normal[2]);
       if (
         this.world.update(
           this.frameTime,
@@ -571,10 +572,14 @@ export class ArEngine {
           this.visualRotation,
           this.worldPosition,
           this.worldRotation,
+          facing,
         )
       ) {
         this.anchor.position.copy(this.worldPosition);
         this.anchor.quaternion.copy(this.worldRotation);
+        /* keep fallback targets synced so any handoff out of world lock has zero snap */
+        this.targetPosition.copy(this.worldPosition);
+        this.targetRotation.copy(this.worldRotation);
         this.worldActive = true;
       }
     }
@@ -587,6 +592,8 @@ export class ArEngine {
     if (this.world.predict(this.frameTime, this.worldPosition, this.worldRotation)) {
       this.anchor.position.copy(this.worldPosition);
       this.anchor.quaternion.copy(this.worldRotation);
+      this.targetPosition.copy(this.worldPosition);
+      this.targetRotation.copy(this.worldRotation);
       this.worldActive = true;
     }
   }

@@ -147,6 +147,7 @@ type QrDetection = {
   corners: CardCorners;
   finders: [Point, Point, Point] | null;
   confidence: number;
+  refined?: boolean;
 };
 
 type BracketLock = {
@@ -338,7 +339,8 @@ export class CardDetector {
     }
 
     let predCorners: CardCorners = prev;
-    if (matchedPairs.length >= 3) {
+    const prevIsGrazing = this.lastPose !== null && Math.abs(this.lastPose.normal[2]) < 0.50;
+    if (matchedPairs.length >= 3 && !prevIsGrazing) {
       const sim = fitSimilarity2D(matchedPairs);
       if (sim) {
         predCorners = prev.map((c) => applySimilarity2D(sim, c)) as CardCorners;
@@ -416,66 +418,169 @@ export class CardDetector {
     }
 
     const qrDiag = qrLocal ? Math.hypot(qrLocal.corners[2].x - qrLocal.corners[0].x, qrLocal.corners[2].y - qrLocal.corners[0].y) : 0;
-    const isCloseUpQr = Boolean(qrLocal && lockedBrackets.length < 2 && (allowCloseUp || qrDiag >= 52) && qrDiag >= 36);
+    const isCloseUpQr = Boolean(qrLocal && qrLocal.refined && lockedBrackets.length < 2 && (allowCloseUp || qrDiag >= 52) && qrDiag >= 36);
+
+    /* Detect low grazing angle (e.g. 12-34 deg pitch looking across the card like an eye-level diorama):
+       on portrait phones the vertical card span shrinks to ~45-100px, where the 4 outer edges
+       (3 striped borders + fold crease) have 50x longer baseline than squashed 4px bracket arms
+       and PnP MUST be warm-started to avoid coplanar Necker-cube mirror flips. */
+    const predW = (Math.hypot(predCorners[1].x - predCorners[0].x, predCorners[1].y - predCorners[0].y) +
+      Math.hypot(predCorners[2].x - predCorners[3].x, predCorners[2].y - predCorners[3].y)) * 0.5;
+    const predH = (Math.hypot(predCorners[3].x - predCorners[0].x, predCorners[3].y - predCorners[0].y) +
+      Math.hypot(predCorners[2].x - predCorners[1].x, predCorners[2].y - predCorners[1].y)) * 0.5;
+    const isGrazing = (this.lastPose !== null && Math.abs(this.lastPose.normal[2]) < 0.58) || predH < predW * 0.38;
+
+    /* Helper: solve PnP warm-started from lastPose to prevent grazing-angle Necker-cube mirror flips */
+    const solveStablePose = (cList: Correspondence[], initC: CardCorners, maxErr: number, preferFresh = false): CardPose | null => {
+      const warm = this.lastPose
+        ? solveCardPoseMultiPoint(cList, initC, focal, px, py, aspect, this.lastPose)
+        : null;
+      const fresh = solveCardPoseMultiPoint(cList, initC, focal, px, py, aspect);
+      let chosen: CardPose | null = null;
+      if (warm && fresh && this.lastPose) {
+        const dotWarm =
+          warm.normal[0] * this.lastPose.normal[0] +
+          warm.normal[1] * this.lastPose.normal[1] +
+          warm.normal[2] * this.lastPose.normal[2];
+        const dotFresh =
+          fresh.normal[0] * this.lastPose.normal[0] +
+          fresh.normal[1] * this.lastPose.normal[1] +
+          fresh.normal[2] * this.lastPose.normal[2];
+        if (preferFresh) {
+          if (fresh.reprojError <= maxErr && dotFresh > 0.90 && fresh.reprojError <= warm.reprojError + 0.15) {
+            chosen = fresh;
+          } else if (warm.reprojError <= maxErr) {
+            chosen = warm;
+          } else if (fresh.reprojError <= maxErr) {
+            chosen = fresh;
+          }
+        } else if (
+          warm.reprojError <= maxErr &&
+          (dotFresh < dotWarm - 0.03 || warm.reprojError <= fresh.reprojError * 1.25 + 0.25)
+        ) {
+          chosen = warm;
+        } else if (fresh.reprojError <= maxErr && dotFresh > 0.90) {
+          chosen = fresh;
+        } else if (warm.reprojError <= maxErr) {
+          chosen = warm;
+        }
+      } else {
+        chosen = warm && warm.reprojError <= maxErr ? warm : fresh && fresh.reprojError <= maxErr ? fresh : null;
+      }
+      if (!chosen) return null;
+      /* Anti-flip guard against lastPose */
+      if (this.lastPose) {
+        const dot =
+          chosen.normal[0] * this.lastPose.normal[0] +
+          chosen.normal[1] * this.lastPose.normal[1] +
+          chosen.normal[2] * this.lastPose.normal[2];
+        const posJump = Math.hypot(
+          chosen.position[0] - this.lastPose.position[0],
+          chosen.position[1] - this.lastPose.position[1],
+          chosen.position[2] - this.lastPose.position[2],
+        );
+        if (dot < 0.86 || posJump > 0.35) return null;
+      }
+      return chosen;
+    };
 
     let corners: CardCorners | null = null;
     let pose: CardPose | null = null;
     let mode: "tracked" | "imagined" = "tracked";
+    let usedGrazingEdges = false;
 
-    if (lockedBrackets.length >= 4) {
-      /* All 4 wide-baseline L-brackets locked: solve exact homography + 6-DoF multi-point PnP */
+    if (lockedBrackets.length >= 4 && !isGrazing) {
+      /* All 4 wide-baseline L-brackets locked on non-grazing view: exact multi-point 6-DoF PnP */
       const Hbr = fitHomographyFromCorrespondences(corrs);
-      if (Hbr) {
-        const initCorners = projectOuterCornersFromH(Hbr);
-        if (initCorners && isConvex(initCorners)) {
-          pose = solveCardPoseMultiPoint(corrs, initCorners, focal, px, py, aspect);
-          if (pose && pose.reprojError <= 6.5) {
-            corners = projectCardCornersSafe(pose, aspect, focal, px, py);
-          }
-        }
+      const initCorners = Hbr ? projectOuterCornersFromH(Hbr) : predCorners;
+      if (initCorners && isConvex(initCorners)) {
+        pose = solveStablePose(corrs, initCorners, 5.5, true);
+        if (pose) corners = projectCardCornersSafe(pose, aspect, focal, px, py);
       }
-    } else if (lockedBrackets.length >= 2 && corrs.length >= 4 && qrLocal) {
-      /* 2–3 L-brackets + QR corners = 6–7 non-collinear correspondences -> exact 6-DoF PnP! */
-      const initPose = this.lastPose ?? solveCardPose(predCorners, focal, px, py, aspect);
-      if (initPose) {
-        pose = solveCardPoseMultiPoint(corrs, predCorners, focal, px, py, aspect, initPose);
-        if (pose && pose.reprojError <= 3.6) {
-          corners = projectCardCornersSafe(pose, aspect, focal, px, py);
-          mode = lockedBrackets.length === 3 ? "tracked" : "imagined";
-        }
+    } else if (lockedBrackets.length >= 2 && corrs.length >= 4 && qrLocal && !isGrazing) {
+      /* 2–3 L-brackets + QR corners on non-grazing view -> exact warm-started 6-DoF PnP */
+      pose = solveStablePose(corrs, predCorners, 3.6, false);
+      if (pose) {
+        corners = projectCardCornersSafe(pose, aspect, focal, px, py);
+        mode = lockedBrackets.length === 3 ? "tracked" : "imagined";
       }
     } else if (isCloseUpQr && qrLocal && corrs.length >= 4) {
-      /* Close-up QR-only (or QR + 1 visible bracket): track directly from the enlarged QR code! */
-      const initPose = this.lastPose ?? solveCardPose(predCorners, focal, px, py, aspect);
-      if (initPose) {
-        const p = solveCardPoseMultiPoint(corrs, predCorners, focal, px, py, aspect, initPose);
-        if (p && p.reprojError <= 5.5 && p.position[2] >= 0.18 && p.position[2] <= 2.4) {
-          /* smooth continuity guard so a noisy single-frame QR edge never flips the 3D plane */
-          const normalDot =
-            p.normal[0] * initPose.normal[0] +
-            p.normal[1] * initPose.normal[1] +
-            p.normal[2] * initPose.normal[2];
-          const posJump = Math.hypot(
-            p.position[0] - initPose.position[0],
-            p.position[1] - initPose.position[1],
-            p.position[2] - initPose.position[2],
-          );
-          if (normalDot > 0.85 && posJump < 0.35) {
-            pose = p;
-            corners = projectCardCornersSafe(p, aspect, focal, px, py);
-            mode = "tracked";
+      /* Close-up QR-only (or QR + 1 visible bracket): warm-start from lastPose so the plane normal stays rock-steady */
+      const p = solveStablePose(corrs, predCorners, 5.5, false);
+      if (p && p.position[2] >= 0.18 && p.position[2] <= 2.4) {
+        pose = p;
+        corners = projectCardCornersSafe(p, aspect, focal, px, py);
+        mode = "tracked";
+      }
+    } else if (isGrazing || (this.imaginedStreak < MAX_IMAGINED_STREAK && !allowCloseUp)) {
+      /* Grazing-angle fused tracker: lock the 4 sharp outer edges (3 striped borders + fold crease)
+         and fuse them with any visible L-brackets + QR corners via warm-started 6-DoF PnP! */
+      const edgeRef =
+        this.refineCardOuterEdges(predCorners, paperRef, true, false) ??
+        (predCorners !== prev ? this.refineCardOuterEdges(prev, paperRef, true, false) : null);
+      if (edgeRef) {
+        /* If outer edges refined cleanly, also give brackets a tight 0.2ms re-snap on the refined trapezoid */
+        const Hedge = uvToScreenHomography(edgeRef.corners);
+        if (Hedge && lockedBrackets.length < 4) {
+          for (let i = 0; i < 4; i++) {
+            if (brackets[i].locked) continue;
+            const retry = this.refineSingleBracket(Hedge, CARD_DESIGN.brackets[i], 8, paperRef.luma);
+            if (retry.locked) brackets[i] = retry;
+          }
+          lockedBrackets = brackets.filter((b) => b.locked);
+        }
+
+        const edgeOnlyCorrs: Correspondence[] = [];
+        const fusedCorrs: Correspondence[] = [];
+        const edgeWeight = edgeRef.missingSide === -1 ? 1.0 : 0.75;
+        const outerUv: [number, number][] = [[0, 0], [1, 0], [1, 1], [0, 1]];
+        for (let i = 0; i < 4; i++) {
+          const isMissingCorner =
+            edgeRef.missingSide !== -1 && (i === edgeRef.missingSide || i === (edgeRef.missingSide + 1) % 4);
+          const c = {
+            u: outerUv[i][0],
+            v: outerUv[i][1],
+            x: edgeRef.corners[i].x,
+            y: edgeRef.corners[i].y,
+            weight: isMissingCorner ? 0.30 : edgeWeight,
+          };
+          edgeOnlyCorrs.push(c);
+          fusedCorrs.push(c);
+        }
+        /* include any cleanly locked L-brackets that agree closely with the outer-edge trapezoid */
+        for (let i = 0; i < 4; i++) {
+          if (brackets[i].locked) {
+            const sp = CARD_DESIGN.brackets[i];
+            const exp = Hedge ? applyHomography(Hedge, sp.u, sp.v) : null;
+            if (!exp || Math.hypot(brackets[i].x - exp.x, brackets[i].y - exp.y) < 10) {
+              fusedCorrs.push({ u: sp.u, v: sp.v, x: brackets[i].x, y: brackets[i].y, weight: 0.75 });
+            }
           }
         }
-      }
-    } else if (this.imaginedStreak < MAX_IMAGINED_STREAK && !allowCloseUp) {
-      /* Fallback: border-aware outer edge refinement with 3-of-4 imagination for the fold crease */
-      const edgeRef = this.refineCardOuterEdges(predCorners, paperRef, true);
-      if (edgeRef) {
-        const p = solveCardPose(edgeRef.corners, focal, px, py, aspect);
-        if (p && p.reprojError <= 7.5) {
+        if (qrLocal && qrLocal.refined) {
+          const { u0, u1, v0, v1 } = CARD_DESIGN.qr;
+          const qUv: [number, number][] = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+          for (let i = 0; i < 4; i++) {
+            fusedCorrs.push({ u: qUv[i][0], v: qUv[i][1], x: qrLocal.corners[i].x, y: qrLocal.corners[i].y, weight: 0.25 });
+          }
+        }
+        const p =
+          solveStablePose(fusedCorrs, edgeRef.corners, 6.0, false) ??
+          solveStablePose(edgeOnlyCorrs, edgeRef.corners, 6.0, false);
+        if (p) {
           pose = p;
-          corners = edgeRef.missingSide !== -1 ? projectCardCornersSafe(p, aspect, focal, px, py) : edgeRef.corners;
-          mode = "imagined";
+          corners = projectCardCornersSafe(p, aspect, focal, px, py);
+          usedGrazingEdges = true;
+          /* When all 4 outer edges lock on a grazing view, treat as continuous tracked (no 14-frame cliff!) */
+          mode = isGrazing && edgeRef.missingSide === -1 ? "tracked" : "imagined";
+        }
+      } else if (lockedBrackets.length >= 3 && corrs.length >= 4) {
+        /* Fallback when outer edges are occluded on a grazing view but 3+ brackets still lock */
+        const p = solveStablePose(corrs, predCorners, 5.0, false);
+        if (p) {
+          pose = p;
+          corners = projectCardCornersSafe(p, aspect, focal, px, py);
+          mode = "tracked";
         }
       }
     }
@@ -487,23 +592,27 @@ export class CardDetector {
     const frame = this.w * this.h;
     const area = polygonArea(corners);
     const maxArea = allowCloseUp || isCloseUpQr ? 24.0 : 3.5;
-    if (area < frame * MIN_AREA_FRACTION || area > frame * maxArea) return null;
-    if (!isCloseUpQr && (pose.aspect < MIN_ASPECT * 0.85 || pose.aspect > MAX_ASPECT * 1.15)) return null;
+    if (area < frame * MIN_AREA_FRACTION * (isGrazing ? 0.55 : 1.0) || area > frame * maxArea) return null;
+    /* At grazing angles raw unconstrained homography aspect is noisy, while known-aspect PnP reprojError is exact */
+    if (!isCloseUpQr && !isGrazing && (pose.aspect < MIN_ASPECT * 0.85 || pose.aspect > MAX_ASPECT * 1.15)) return null;
 
     if (!isCloseUpQr) {
       /* Tighter continuity guard when fewer than 3 brackets are locked so weak extrapolations never drift */
-      const maxFrac = lockedBrackets.length >= 3 ? 0.22 : 0.095;
+      const maxFrac = lockedBrackets.length >= 3 || usedGrazingEdges ? 0.20 : 0.095;
       const allowedJump = Math.min(Math.max(this.w, this.h) * 0.14, Math.max(14, cardDiag * maxFrac));
       for (let i = 0; i < 4; i++) {
         if (Math.hypot(corners[i].x - predCorners[i].x, corners[i].y - predCorners[i].y) > allowedJump) return null;
       }
     }
 
-    /* continuous plane-lock watchdog: ensure we are still on the QR + 4-bracket scene plane */
+    /* continuous plane-lock watchdog: ensure we are still on the QR + 4-bracket + 3-sided-border scene plane */
     const verification = this.verifyScenePlane(corners, brackets, qrLocal);
     if (verification.stampPenalty > 0.45) return null;
     if (isCloseUpQr) {
       if (verification.qrScore < 0.42) return null;
+    } else if (usedGrazingEdges && isGrazing) {
+      /* At low grazing angles the 8px-tall QR blurs vertically, so verify via the 3-sided striped border + clean paper */
+      if (verification.borderScore < 0.35 && verification.qrScore < 0.25 && verification.lockedBrackets < 2) return null;
     } else {
       if (verification.qrScore < 0.28 && verification.lockedBrackets < 3) return null;
       if (verification.total < 0.34) return null;
@@ -600,11 +709,14 @@ export class CardDetector {
     if (qrCands.length === 0) return null;
 
     let best: { result: DetectionResult; score: number } | null = null;
-    for (const qr of qrCands.slice(0, 10)) {
+    const limit = Math.min(qrCands.length, 10);
+    for (let idx = 0; idx < limit; idx++) {
+      const qr = qrCands[idx];
       const built = this.expandQrToCardPlane(qr, focal, px, py, previous, aspect, allowCloseUp);
       if (built && (!best || built.score > best.score)) {
         best = built;
-        if (best.score >= 0.72) break;
+        /* Only early-exit when unambiguous ISO QR finders locked, or after checking all 4 rotations of the primary cluster */
+        if (best.score >= 0.78 && (qr.finders !== null || idx >= 3)) break;
       }
     }
     return best;
@@ -928,9 +1040,9 @@ export class CardDetector {
 
         const bw = maxX - minX + 1;
         const bh = maxY - minY + 1;
-        /* QR size in 2x coords: ~6..80 (12..160 px in search frame) */
-        if (bw < 6 || bh < 6 || bw > gw * 0.36 || bh > gh * 0.42) continue;
-        if (bw > bh * 2.6 || bh > bw * 2.6) continue;
+        /* QR size in 2x coords: allows foreshortened grazing QRs down to 8px tall (bh >= 4) */
+        if (bw < 4 || bh < 4 || Math.max(bw, bh) < 6 || bw > gw * 0.36 || bh > gh * 0.42) continue;
+        if (bw > bh * 4.2 || bh > bw * 4.2) continue;
         const fill = area / (bw * bh);
         if (fill < 0.42) continue;
 
@@ -1057,9 +1169,45 @@ export class CardDetector {
     if (!qr.finders && capRough < -0.25) return null;
 
     const roughDiag = Math.hypot(roughCorners[2].x - roughCorners[0].x, roughCorners[2].y - roughCorners[0].y);
+    const qrW = (Math.hypot(qr.corners[1].x - qr.corners[0].x, qr.corners[1].y - qr.corners[0].y) +
+      Math.hypot(qr.corners[2].x - qr.corners[3].x, qr.corners[2].y - qr.corners[3].y)) * 0.5;
+    const qrH = (Math.hypot(qr.corners[3].x - qr.corners[0].x, qr.corners[3].y - qr.corners[0].y) +
+      Math.hypot(qr.corners[2].x - qr.corners[1].x, qr.corners[2].y - qr.corners[1].y)) * 0.5;
+    const isStrongGrazingInit = qrH < qrW * 0.58;
+    const isObliqueInit = qrH < qrW * 0.80;
+    const roughInFrame = roughCorners.every(
+      (c) => c.x >= -this.w * 0.05 && c.y >= -this.h * 0.05 && c.x <= this.w * 1.05 && c.y <= this.h * 1.05,
+    );
+
     const searchRad1 = Math.max(28, Math.min(96, Math.round(roughDiag * 0.22)));
     let brackets = this.refineAllBrackets(Hqr, searchRad1, paperRef.luma);
     let lockedCount = brackets.filter((b) => b.locked).length;
+
+    /* Grazing/oblique cold-start bootstrap: when perspective foreshortening makes the card a steep
+       trapezoid (14-32 deg pitch), affine QR extrapolation misses the ±35 deg slanted L-brackets.
+       Only invoke when rough corners lie inside the frame AND either we have < 4 brackets or strong grazing! */
+    let grazingOuterEdges: CardCorners | null = null;
+    if (!allowCloseUp && roughInFrame && (isStrongGrazingInit || (isObliqueInit && lockedCount < 4) || lockedCount < 3)) {
+      const e1 = this.refineCardOuterEdges(roughCorners, paperRef, true, true);
+      const e2 = e1 ? this.refineCardOuterEdges(e1.corners, paperRef, true, false) ?? e1 : null;
+      if (e2 && isConvex(e2.corners)) {
+        const Hedge = uvToScreenHomography(e2.corners);
+        if (Hedge) {
+          const edgeBrackets = this.refineAllBrackets(Hedge, 14, paperRef.luma);
+          const edgeLocked = edgeBrackets.filter((b) => b.locked).length;
+          if (
+            edgeLocked > lockedCount ||
+            ((isStrongGrazingInit || (isObliqueInit && e2.missingSide === -1)) && edgeLocked >= lockedCount)
+          ) {
+            brackets = edgeBrackets;
+            lockedCount = edgeLocked;
+            grazingOuterEdges = e2.corners;
+          } else if ((isStrongGrazingInit || isObliqueInit) && e2.missingSide === -1) {
+            grazingOuterEdges = e2.corners;
+          }
+        }
+      }
+    }
 
     /* Pass 2 & Pass 3: iteratively tighten homography from locked brackets + QR until all visible brackets lock */
     for (let pass = 0; pass < 2 && lockedCount >= 2; pass++) {
@@ -1070,8 +1218,14 @@ export class CardDetector {
           passCorrs.push({ u: sp.u, v: sp.v, x: brackets[i].x, y: brackets[i].y, weight: 1.0 });
         }
       }
-      if (lockedCount < 4) {
-        for (const q of qrCorrs) passCorrs.push({ ...q, weight: lockedCount === 3 ? 0.40 : 0.55 });
+      /* Always retain QR anchor weight so a single outlier bracket in Pass 1 can never warp the homography */
+      const qrPassW = lockedCount >= 4 ? 0.30 : lockedCount === 3 ? 0.45 : 0.60;
+      for (const q of qrCorrs) passCorrs.push({ ...q, weight: qrPassW });
+      if (grazingOuterEdges && isStrongGrazingInit) {
+        const outerUv: [number, number][] = [[0, 0], [1, 0], [1, 1], [0, 1]];
+        for (let i = 0; i < 4; i++) {
+          passCorrs.push({ u: outerUv[i][0], v: outerUv[i][1], x: grazingOuterEdges[i].x, y: grazingOuterEdges[i].y, weight: 0.85 });
+        }
       }
       const Hnext = fitHomographyFromCorrespondences(passCorrs);
       if (!Hnext) break;
@@ -1096,40 +1250,89 @@ export class CardDetector {
       qrDiag >= 48 &&
       (qr.finders !== null || (qr.confidence >= 0.60 && capRough >= 0.25));
 
-    if (lockedCount < 2 && !allowQrOnlyCloseUp) return null;
+    const allowGrazingEdgeAcquire = Boolean(grazingOuterEdges && isStrongGrazingInit && !allowCloseUp);
+    if (lockedCount < 2 && !allowQrOnlyCloseUp && !allowGrazingEdgeAcquire) return null;
 
-    /* Assemble final multi-fiducial correspondences */
+    /* Assemble final multi-fiducial correspondences:
+       - On non-grazing views with >= 3 locked L-brackets, trust the exact 0.2px sub-pixel brackets + QR!
+       - On strong grazing views (< 24 deg pitch) where vertical bracket arms squash to 3-5px,
+         fuse the full-perimeter outer edges with inlier brackets + QR! */
+    const useOuterInPnP = Boolean(grazingOuterEdges && (isStrongGrazingInit || lockedCount < 3));
     const finalCorrs: Correspondence[] = [];
+    const HedgeFinal = grazingOuterEdges ? uvToScreenHomography(grazingOuterEdges) : null;
+    if (useOuterInPnP && grazingOuterEdges) {
+      const outerUv: [number, number][] = [[0, 0], [1, 0], [1, 1], [0, 1]];
+      const ew = isStrongGrazingInit ? 1.0 : 0.65;
+      for (let i = 0; i < 4; i++) {
+        finalCorrs.push({ u: outerUv[i][0], v: outerUv[i][1], x: grazingOuterEdges[i].x, y: grazingOuterEdges[i].y, weight: ew });
+      }
+    }
     for (let i = 0; i < 4; i++) {
       if (brackets[i].locked) {
         const sp = CARD_DESIGN.brackets[i];
-        finalCorrs.push({ u: sp.u, v: sp.v, x: brackets[i].x, y: brackets[i].y, weight: 1.0 });
+        /* On grazing outer-edge locks, reject outlier brackets that disagree strongly with the outer trapezoid */
+        const exp = HedgeFinal && useOuterInPnP ? applyHomography(HedgeFinal, sp.u, sp.v) : null;
+        if (!exp || Math.hypot(brackets[i].x - exp.x, brackets[i].y - exp.y) < 16) {
+          finalCorrs.push({ u: sp.u, v: sp.v, x: brackets[i].x, y: brackets[i].y, weight: 1.0 });
+        }
       }
     }
-    const qWeight = lockedCount >= 4 ? 0.25 : lockedCount === 3 ? 0.55 : lockedCount === 2 ? 0.85 : 1.0;
+    const qWeight = lockedCount >= 4 ? 0.25 : lockedCount === 3 ? 0.55 : lockedCount === 2 ? 0.85 : 0.45;
     for (const q of qrCorrs) finalCorrs.push({ ...q, weight: qWeight });
 
-    const Hfinal = lockedCount >= 2 ? fitHomographyFromCorrespondences(finalCorrs) : Hqr;
+    const Hfinal = finalCorrs.length >= 4 ? fitHomographyFromCorrespondences(finalCorrs) : Hqr;
     if (!Hfinal) return null;
-    const fittedCorners = projectOuterCornersFromH(Hfinal);
+    const fittedCorners = useOuterInPnP && grazingOuterEdges ? grazingOuterEdges : projectOuterCornersFromH(Hfinal);
     if (!fittedCorners || !isConvex(fittedCorners)) return null;
 
-    const pose = solveCardPoseMultiPoint(finalCorrs, fittedCorners, focal, px, py, aspect);
+    let pose = solveCardPoseMultiPoint(finalCorrs, fittedCorners, focal, px, py, aspect);
+    /* If non-grazing bracket PnP failed, had high residual, or distorted rawAspect on an oblique view
+       where all 4 outer edges locked cleanly, fall back to fusing outer edges + inlier brackets + QR! */
+    if (
+      (!pose || pose.reprojError > 3.5 || pose.aspect < MIN_ASPECT * 0.85 || pose.aspect > MAX_ASPECT * 1.15) &&
+      grazingOuterEdges &&
+      !useOuterInPnP
+    ) {
+      const fbCorrs: Correspondence[] = [];
+      const outerUv: [number, number][] = [[0, 0], [1, 0], [1, 1], [0, 1]];
+      for (let i = 0; i < 4; i++) {
+        fbCorrs.push({ u: outerUv[i][0], v: outerUv[i][1], x: grazingOuterEdges[i].x, y: grazingOuterEdges[i].y, weight: 1.0 });
+      }
+      for (let i = 0; i < 4; i++) {
+        if (brackets[i].locked) {
+          const sp = CARD_DESIGN.brackets[i];
+          const exp = HedgeFinal ? applyHomography(HedgeFinal, sp.u, sp.v) : null;
+          if (!exp || Math.hypot(brackets[i].x - exp.x, brackets[i].y - exp.y) < 16) {
+            fbCorrs.push({ u: sp.u, v: sp.v, x: brackets[i].x, y: brackets[i].y, weight: 0.9 });
+          }
+        }
+      }
+      for (const q of qrCorrs) fbCorrs.push({ ...q, weight: 0.35 });
+      const fbPose = solveCardPoseMultiPoint(fbCorrs, grazingOuterEdges, focal, px, py, aspect);
+      if (fbPose && (!pose || fbPose.reprojError < pose.reprojError || pose.aspect < MIN_ASPECT * 0.85 || pose.aspect > MAX_ASPECT * 1.15)) {
+        pose = fbPose;
+      }
+    }
     if (!pose || pose.reprojError > (allowQrOnlyCloseUp ? 5.5 : 7.5)) return null;
-    if (!allowQrOnlyCloseUp && (pose.aspect < MIN_ASPECT * 0.85 || pose.aspect > MAX_ASPECT * 1.15)) return null;
+    const minRawAspect = isObliqueInit && pose.reprojError <= 6.0 ? MIN_ASPECT * 0.62 : MIN_ASPECT * 0.85;
+    if (!allowQrOnlyCloseUp && !allowGrazingEdgeAcquire && (pose.aspect < minRawAspect || pose.aspect > MAX_ASPECT * 1.15)) return null;
 
     const finalCorners = projectCardCornersSafe(pose, aspect, focal, px, py);
     if (!finalCorners) return null;
     if (!allowQrOnlyCloseUp && !isConvex(finalCorners)) return null;
 
     const area = polygonArea(finalCorners);
-    if (area < frame * MIN_AREA_FRACTION || area > frame * (allowQrOnlyCloseUp ? 28.0 : MAX_AREA_FRACTION)) return null;
+    if (area < frame * MIN_AREA_FRACTION * (allowGrazingEdgeAcquire ? 0.55 : 1.0) || area > frame * (allowQrOnlyCloseUp ? 28.0 : MAX_AREA_FRACTION)) return null;
 
     /* Full scene-plane verification (rejects wish half, unfolded card, flipped orientation, random paper) */
     const verification = this.verifyScenePlane(finalCorners, brackets, qr);
     if (allowQrOnlyCloseUp) {
       if (verification.stampPenalty > 0.35 || verification.qrScore < 0.52) return null;
       if (qr.finders === null && verification.captionScore < 0.20) return null;
+    } else if (allowGrazingEdgeAcquire && lockedCount < 2) {
+      if (verification.stampPenalty > 0.30 || verification.qrScore < 0.45 || verification.borderScore < 0.38 || verification.captionScore < 0.15) {
+        return null;
+      }
     } else if (!this.acceptsVerification(verification, qr.finders !== null)) {
       return null;
     }
@@ -1223,22 +1426,23 @@ export class CardDetector {
     const lenV = Math.hypot(vecVx, vecVy);
 
     if (
-      lenH < 4.5 || lenV < 4.5 || lenH > Math.max(w, h) * 0.25 || lenV > Math.max(w, h) * 0.25 ||
+      lenH < 2.8 || lenV < 2.8 || lenH > Math.max(w, h) * 0.25 || lenV > Math.max(w, h) * 0.25 ||
       p0.x < -radius || p0.y < -radius || p0.x >= w + radius || p0.y >= h + radius
     ) {
       return { x: p0.x, y: p0.y, confidence: 0, locked: false };
     }
 
-    /* unit directions and perpendicular normals for each arm */
+    /* unit directions and perpendicular normals for each arm (separate flank distances handle grazing foreshortening!) */
     const uhx = vecHx / lenH, uhy = vecHy / lenH;
     const uvx = vecVx / lenV, uvy = vecVy / lenV;
     const nhx = -uhy, nhy = uhx;
     const nvx = -uvy, nvy = uvx;
-    const flankD = Math.max(2.2, Math.min(4.2, Math.min(lenH, lenV) * 0.22));
-    const minContrast = Math.max(9.5, paperLuma * 0.065);
+    const flankH = Math.max(1.8, Math.min(3.5, lenV * 0.28));
+    const flankV = Math.max(1.8, Math.min(3.5, lenH * 0.24));
+    const minContrast = Math.max(9.5, paperLuma * 0.068);
 
     /* Achromatic thin-line dark-valley score at point (x, y) perpendicular to (nx, ny) */
-    const ridgeAt = (x: number, y: number, nx: number, ny: number, dilate: boolean): number => {
+    const ridgeAt = (x: number, y: number, nx: number, ny: number, flankD: number, dilate: boolean): number => {
       if (x < 3 || y < 3 || x >= w - 3 || y >= h - 3) return 0;
       const ix = x | 0, iy = y | 0;
       const idx = iy * w + ix;
@@ -1282,8 +1486,8 @@ export class CardDetector {
       const samples = 6;
       for (let k = 0; k < samples; k++) {
         const t = 0.14 + (0.76 * k) / (samples - 1);
-        const rH = ridgeAt(cx + vecHx * t, cy + vecHy * t, nhx, nhy, dilate);
-        const rV = ridgeAt(cx + vecVx * t, cy + vecVy * t, nvx, nvy, dilate);
+        const rH = ridgeAt(cx + vecHx * t, cy + vecHy * t, nhx, nhy, flankH, dilate);
+        const rV = ridgeAt(cx + vecVx * t, cy + vecVy * t, nvx, nvy, flankV, dilate);
         sumH += rH;
         sumV += rV;
         if (rH > minContrast * 0.58) hitsH++;
@@ -1300,8 +1504,8 @@ export class CardDetector {
       let extPenalty = 0;
       for (let k = 0; k < 2; k++) {
         const t = 0.24 + k * 0.28;
-        extPenalty += ridgeAt(cx - vecHx * t, cy - vecHy * t, nhx, nhy, false);
-        extPenalty += ridgeAt(cx - vecVx * t, cy - vecVy * t, nvx, nvy, false);
+        extPenalty += ridgeAt(cx - vecHx * t, cy - vecHy * t, nhx, nhy, flankH, false);
+        extPenalty += ridgeAt(cx - vecVx * t, cy - vecVy * t, nvx, nvy, flankV, false);
       }
       extPenalty *= 0.25;
 
@@ -1366,9 +1570,9 @@ export class CardDetector {
     }
 
     /* Sub-pixel refinement: fit dark-ridge lines along Arm H and Arm V and intersect */
-    const fitArmLine = (vx: number, vy: number, nx: number, ny: number): Line | null => {
+    const fitArmLine = (vx: number, vy: number, nx: number, ny: number, flankD: number): Line | null => {
       const pts: WeightedPoint[] = [];
-      const steps = Math.max(6, Math.min(12, Math.round(Math.hypot(vx, vy) * 0.6)));
+      const steps = Math.max(5, Math.min(12, Math.round(Math.hypot(vx, vy) * 0.7)));
       for (let k = 0; k < steps; k++) {
         const t = 0.15 + (0.76 * k) / (steps - 1);
         const sx = bestX + vx * t;
@@ -1376,7 +1580,7 @@ export class CardDetector {
         let bD = 0, bVal = 0;
         const vals = [0, 0, 0, 0, 0, 0, 0]; /* d = -3..+3 */
         for (let di = -3; di <= 3; di++) {
-          const v = ridgeAt(sx + nx * di, sy + ny * di, nx, ny, false);
+          const v = ridgeAt(sx + nx * di, sy + ny * di, nx, ny, flankD, false);
           vals[di + 3] = v;
           if (v > bVal) { bVal = v; bD = di; }
         }
@@ -1393,8 +1597,8 @@ export class CardDetector {
       return fitLineWeighted(pts);
     };
 
-    const lineH = fitArmLine(vecHx, vecHy, nhx, nhy);
-    const lineV = fitArmLine(vecVx, vecVy, nvx, nvy);
+    const lineH = fitArmLine(vecHx, vecHy, nhx, nhy, flankH);
+    const lineV = fitArmLine(vecVx, vecVy, nvx, nvy, flankV);
     let rx = bestX, ry = bestY;
     if (lineH && lineV) {
       const inter = intersect(lineH, lineV);
@@ -1418,7 +1622,7 @@ export class CardDetector {
     const quad = refined ?? predQuad;
     const score = this.scoreQrBox(quad, paperLuma);
     if (score < 0.36) return null;
-    return { corners: quad, finders: null, confidence: score };
+    return { corners: quad, finders: null, confidence: score, refined: refined !== null };
   }
 
   /**
@@ -1433,15 +1637,15 @@ export class CardDetector {
     for (let s = 0; s < 4; s++) {
       const a = quad[s], b = quad[(s + 1) % 4];
       const len = Math.hypot(b.x - a.x, b.y - a.y);
-      if (len < 10) return null;
+      if (len < 6) return null;
       let nx = -(b.y - a.y) / len, ny = (b.x - a.x) / len;
       if ((cx - a.x) * nx + (cy - a.y) * ny < 0) { nx = -nx; ny = -ny; }
 
       const samples = Math.max(8, Math.min(18, Math.round(len * 0.45)));
-      /* keep search radius tight on small/distant QRs so it never leaps onto caption text,
-         and widen proportionally on large close-up QRs (where the gap to caption is 10-20px) */
+      /* Keep search radius tight on small/distant QRs so it never leaps onto caption text,
+         and widen proportionally on large close-up QRs (where the gap to caption is 15-24px). */
       const rad = len >= 48
-        ? Math.max(4, Math.min(10, Math.round(len * 0.11)))
+        ? Math.max(5, Math.min(13, Math.round(len * 0.13)))
         : Math.max(2, Math.min(4, Math.round(len * 0.11)));
       const pts: WeightedPoint[] = [];
 
@@ -1655,9 +1859,9 @@ export class CardDetector {
     const flankClean = this.measureCleanFlanks(H, paperLuma);
 
     const raw =
-      qrScore * 0.34 +
-      bracketScore * 0.32 +
-      borderScore * 0.16 +
+      qrScore * 0.32 +
+      bracketScore * 0.28 +
+      borderScore * 0.22 +
       captionScore * 0.10 +
       flankClean * 0.08 -
       stampPenalty * 0.65;
@@ -1676,6 +1880,8 @@ export class CardDetector {
   private acceptsVerification(v: DesignVerification, hasQrFinders: boolean): boolean {
     if (v.stampPenalty > 0.35) return false;
     if (v.qrScore < 0.38) return false;
+    /* Reject inverted 180° orientation or borderless fakes (scoreThreeSidedBorder returns >= 0.35 when off-screen!) */
+    if (v.borderScore < 0.12) return false;
     if (hasQrFinders) {
       return v.lockedBrackets >= 2 && v.total >= 0.44;
     }
@@ -2168,9 +2374,15 @@ export class CardDetector {
     corners: CardCorners,
     paperRef: PaperStats,
     allowThreeOfFour: boolean,
+    wideInit = false,
   ): { corners: CardCorners; missingSide: number } | null {
     const cx = (corners[0].x + corners[1].x + corners[2].x + corners[3].x) / 4;
     const cy = (corners[0].y + corners[1].y + corners[2].y + corners[3].y) / 4;
+    const cardW = (Math.hypot(corners[1].x - corners[0].x, corners[1].y - corners[0].y) +
+      Math.hypot(corners[2].x - corners[3].x, corners[2].y - corners[3].y)) * 0.5;
+    const cardH = (Math.hypot(corners[3].x - corners[0].x, corners[3].y - corners[0].y) +
+      Math.hypot(corners[2].x - corners[1].x, corners[2].y - corners[1].y)) * 0.5;
+
     const lines: (Line | null)[] = [null, null, null, null];
     const minEdge = Math.max(8, paperRef.luma * 0.05);
 
@@ -2182,27 +2394,83 @@ export class CardDetector {
       if ((cx - a.x) * nx + (cy - a.y) * ny < 0) { nx = -nx; ny = -ny; }
 
       const isFoldCrease = s === 0; /* Top edge = fold crease (cream on both sides, no red/green border!) */
+      const isHoriz = s === 0 || s === 2;
+      /* Scale perpendicular search radius by the PERPENDICULAR card span so grazing-angle horizontal
+         edges never jump onto ruled wish lines above the fold crease or caption text inside! */
+      const perpSpan = isHoriz ? cardH : cardW;
+      const deepDist = Math.max(5, Math.min(10, Math.round(perpSpan * 0.16)));
       const samples = Math.max(14, Math.min(40, Math.round(len / 4)));
-      const radius = Math.max(8, Math.min(18, Math.round(len * 0.10)));
+      const radius = wideInit
+        ? isHoriz
+          ? Math.max(10, Math.min(26, Math.round(perpSpan * 0.34)))
+          : Math.max(18, Math.min(48, Math.round(perpSpan * 0.16)))
+        : isFoldCrease
+          ? Math.max(5, Math.min(10, Math.round(perpSpan * 0.13)))
+          : isHoriz
+            ? Math.max(6, Math.min(12, Math.round(perpSpan * 0.15)))
+            : Math.max(7, Math.min(16, Math.round(perpSpan * 0.075)));
+
+      const priorWeight = wideInit ? 0.12 : isFoldCrease ? 0.30 : 0.22;
       const pts: WeightedPoint[] = [];
+      const respLen = radius * 2 + 1;
+      const scores = new Float32Array(respLen);
 
       for (let k = 0; k < samples; k++) {
         const t = 0.08 + (0.84 * (k + 0.5)) / samples;
         const sx = a.x + (b.x - a.x) * t;
         const sy = a.y + (b.y - a.y) * t;
-        let bestD = 0, bestScore = 0;
+        let maxScore = 0;
+        let bestIdx = radius;
 
-        for (let d = -radius; d <= radius; d++) {
+        for (let di = 0; di < respLen; di++) {
+          const d = di - radius;
           const x = sx + nx * d, y = sy + ny * d;
           const g = isFoldCrease
             ? this.foldCreaseResponse(x, y, nx, ny, paperRef)
-            : this.stripedEdgeResponse(x, y, nx, ny, paperRef);
-          const prior = 1 - 0.20 * (Math.abs(d) / (radius + 1));
-          const weighted = g * prior;
-          if (weighted > bestScore) { bestScore = weighted; bestD = d; }
+            : this.stripedEdgeResponse(x, y, nx, ny, paperRef, deepDist);
+          const prior = 1 - priorWeight * (Math.abs(d) / (radius + 1));
+          const wScore = g * prior;
+          scores[di] = wScore;
+          if (wScore > maxScore) {
+            maxScore = wScore;
+            bestIdx = di;
+          }
         }
-        if (bestScore < minEdge) continue;
-        pts.push({ x: sx + nx * bestD, y: sy + ny * bestD, w: bestScore });
+        if (maxScore < minEdge) continue;
+
+        /* For striped outer borders, prefer the OUTERMOST strong local peak so we lock onto
+           the card's true outer silhouette rather than the inner edge of the candy-cane stripe!
+           For the top fold crease (s=0), prefer the INNERMOST strong local peak (scanning from the
+           blank scene interior outward) so we NEVER jump past the fold crease onto ruled writing lines! */
+        if (!isFoldCrease && bestIdx > 1) {
+          const outerThresh = maxScore * 0.70;
+          for (let di = 1; di < bestIdx; di++) {
+            if (scores[di] >= outerThresh && scores[di] >= scores[di - 1] && scores[di] >= scores[di + 1]) {
+              bestIdx = di;
+              maxScore = scores[di];
+              break;
+            }
+          }
+        } else if (isFoldCrease && bestIdx < respLen - 2) {
+          const innerThresh = maxScore * 0.62;
+          for (let di = respLen - 2; di > bestIdx; di--) {
+            if (scores[di] >= innerThresh && scores[di] >= scores[di - 1] && scores[di] >= scores[di + 1]) {
+              bestIdx = di;
+              maxScore = scores[di];
+              break;
+            }
+          }
+        }
+
+        /* Parabolic sub-pixel peak refinement */
+        let sub = 0;
+        if (bestIdx > 0 && bestIdx < respLen - 1) {
+          const vL = scores[bestIdx - 1], vC = scores[bestIdx], vR = scores[bestIdx + 1];
+          const denom = vL - 2 * vC + vR;
+          if (denom < -1e-3) sub = Math.max(-0.5, Math.min(0.5, (0.5 * (vL - vR)) / denom));
+        }
+        const bestD = bestIdx - radius + sub;
+        pts.push({ x: sx + nx * bestD, y: sy + ny * bestD, w: maxScore });
       }
       const minPts = Math.max(6, Math.floor(samples * 0.28));
       if (pts.length < minPts) continue;
@@ -2249,12 +2517,20 @@ export class CardDetector {
     return { corners: out as CardCorners, missingSide };
   }
 
-  /** Edge response for Left/Right/Bottom outer edges: allows red/green candy-cane border right inside! */
-  private stripedEdgeResponse(x: number, y: number, nx: number, ny: number, paperRef: PaperStats): number {
-    const { w, h, rgba, gray } = this;
-    const inX = x + nx * 2, inY = y + ny * 2;
-    const deepX = x + nx * 9, deepY = y + ny * 9;
-    const outX = x - nx * 2.5, outY = y - ny * 2.5;
+  /** Edge response for Left/Right/Bottom outer edges: locks onto the OUTER card silhouette (not inner stripe!). */
+  private stripedEdgeResponse(
+    x: number,
+    y: number,
+    nx: number,
+    ny: number,
+    paperRef: PaperStats,
+    deepDist: number,
+  ): number {
+    const { w, h, rgba, gray, pale } = this;
+    const inX = x + nx * 1.5, inY = y + ny * 1.5;
+    const deepX = x + nx * deepDist, deepY = y + ny * deepDist;
+    const outX = x - nx * 2.0, outY = y - ny * 2.0;
+    const out2X = x - nx * 4.0, out2Y = y - ny * 4.0;
     if (
       inX < 1 || inY < 1 || inX >= w - 2 || inY >= h - 2 ||
       outX < 1 || outY < 1 || outX >= w - 2 || outY >= h - 2 ||
@@ -2262,16 +2538,36 @@ export class CardDetector {
     ) {
       return 0;
     }
-    /* deeper inside the border (~9px) should be cream paper */
+    /* deeper inside the border should be clean cream paper */
     const deepIdx = (deepY | 0) * w + (deepX | 0);
-    if (gray[deepIdx] < paperRef.luma * 0.45) return 0;
+    if (gray[deepIdx] < paperRef.luma * 0.48 || pale[deepIdx] === 0) return 0;
+
+    /* Reject inner edge of the candy-cane border: only reject true saturated crimson-red or forest-green
+       border ink (never warm brown wood or beige surfaces whose r-g ~ 35-42 has lower r/g ratio!). */
+    const isStripeColor = (pOff: number): boolean => {
+      const r = rgba[pOff], g = rgba[pOff + 1], b = rgba[pOff + 2];
+      const isCrimson = r > 65 && r - g > 42 && r > g * 1.55 && r > b * 1.55;
+      const isForest = g > 38 && g - r > 12 && g - b > 8;
+      return isCrimson || isForest;
+    };
+
+    const outIdx = (outY | 0) * w + (outX | 0);
+    const outP = outIdx * 4;
+    if (isStripeColor(outP)) return 0;
+    if (out2X >= 1 && out2Y >= 1 && out2X < w - 2 && out2Y < h - 2) {
+      const out2P = ((out2Y | 0) * w + (out2X | 0)) * 4;
+      if (isStripeColor(out2P)) return 0;
+    }
 
     const inIdx = (inY | 0) * w + (inX | 0);
-    const outIdx = (outY | 0) * w + (outX | 0);
-    const inP = inIdx * 4, outP = outIdx * 4;
-    const lDiff = Math.abs(gray[inIdx] - gray[outIdx]);
-    const cDiff = (Math.abs(rgba[inP] - rgba[outP]) + Math.abs(rgba[inP + 1] - rgba[outP + 1]) + Math.abs(rgba[inP + 2] - rgba[outP + 2])) / 3;
-    return lDiff * 0.7 + cDiff * 0.65;
+    const inP = inIdx * 4;
+    const lDiff = Math.abs(this.sampleGray(inX, inY) - this.sampleGray(outX, outY));
+    const cDiff =
+      (Math.abs(rgba[inP] - rgba[outP]) + Math.abs(rgba[inP + 1] - rgba[outP + 1]) + Math.abs(rgba[inP + 2] - rgba[outP + 2])) /
+      3;
+    /* Bonus when inside pixel is actual red/green candy-cane border ink transitioning from background */
+    const stripeBonus = isStripeColor(inP) ? 1.55 : 1.0;
+    return (lDiff * 0.7 + cDiff * 0.65) * stripeBonus;
   }
 
   /** Edge response for the Top fold crease (shadow valley or shading step between flat and upright halves). */
@@ -2279,12 +2575,13 @@ export class CardDetector {
     const { w, h } = this;
     if (x < 4 || y < 4 || x >= w - 4 || y >= h - 4) return 0;
     const c = this.sampleGray(x, y);
-    const pIn = this.sampleGray(x + nx * 3, y + ny * 3);
-    const pOut = this.sampleGray(x - nx * 3, y - ny * 3);
-    if (pIn < paperRef.luma * 0.45) return 0;
+    const pIn = this.sampleGray(x + nx * 2.8, y + ny * 2.8);
+    const pIn2 = this.sampleGray(x + nx * 5.5, y + ny * 5.5);
+    const pOut = this.sampleGray(x - nx * 2.8, y - ny * 2.8);
+    if (pIn < paperRef.luma * 0.50 || pIn2 < paperRef.luma * 0.48) return 0;
     const valley = Math.min(pIn, pOut) - c;
     const step = Math.abs(pIn - pOut);
-    return Math.max(valley > 4 ? valley * 2.1 : 0, step > 10 ? step * 0.9 : 0);
+    return Math.max(valley > 3.5 ? valley * 2.2 : 0, step > 9 ? step * 0.95 : 0);
   }
 
   /* ==========================================================================
@@ -3136,7 +3433,7 @@ function solveCardPoseMultiPoint(
   const jtj = new Float64Array(36);
   const jtr = new Float64Array(6);
 
-  for (let iter = 0; iter < 8; iter++) {
+  for (let iter = 0; iter < 14; iter++) {
     jtj.fill(0);
     jtr.fill(0);
     for (let i = 0; i < corrs.length; i++) {
