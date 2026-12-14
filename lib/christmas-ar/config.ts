@@ -7,7 +7,7 @@ export const AR = {
 
   card: {
     /**
-     * Exact height / width of the scene half (the flat QR + 4-bracket plane: 512 / 769 = 0.666).
+     * Exact height / width of the purple scalloped scene plane (664 / 1000 = 0.664).
      */
     aspect: CARD_DESIGN.aspect,
   },

@@ -236,7 +236,7 @@ export default function ChristmasExperience() {
             <span className="xmas__anchor xmas__anchor--bl" />
           </div>
           {tracking === "searching" && !locked ? (
-            <p className="xmas__hint" role="status">Point at the QR &amp; 4 corner marks on {AR.markerName}</p>
+            <p className="xmas__hint" role="status">Point at the purple card surface on {AR.markerName}</p>
           ) : locked ? (
             <p key="locked-hint" className="xmas__hint xmas__hint--greeting" role="status">
               Scene locked · Move closer &amp; look around

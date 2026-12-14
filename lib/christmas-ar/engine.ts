@@ -653,36 +653,14 @@ export class ArEngine {
         ctx.fillText(`${["TL", "TR", "BR", "BL"][i]}${a?.status === "imagined" ? "*" : ""}`, p.x + 7, p.y - 5);
       });
 
-      /* draw the 4 printed L-bracket fiducials + QR tracker box */
-      if (fiducials) {
-        fiducials.brackets.forEach((b, i) => {
-          const p = toScreen(b);
-          const color = b.status === "locked" ? "#ff57c8" : "#8888ff";
+      /* draw active KLT optical-flow keypoints locked on the purple scalloped surface */
+      if (fiducials?.keypoints) {
+        ctx.fillStyle = "#00f0ff";
+        for (const kp of fiducials.keypoints) {
+          const p = toScreen(kp);
           ctx.beginPath();
-          ctx.arc(p.x, p.y, 6, 0, Math.PI * 2);
-          ctx.strokeStyle = color;
-          ctx.lineWidth = 2;
-          ctx.stroke();
-          ctx.fillStyle = color;
-          ctx.fillText(`B${i}`, p.x + 8, p.y + 4);
-        });
-
-        const qrPts = fiducials.qrCorners.map(toScreen);
-        ctx.beginPath();
-        qrPts.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
-        ctx.closePath();
-        ctx.strokeStyle = "#00f0ff";
-        ctx.lineWidth = 2;
-        ctx.stroke();
-
-        if (fiducials.qrFinders) {
-          for (const f of fiducials.qrFinders) {
-            const p = toScreen(f);
-            ctx.beginPath();
-            ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
-            ctx.fillStyle = "#00f0ff";
-            ctx.fill();
-          }
+          ctx.arc(p.x, p.y, 2.5, 0, Math.PI * 2);
+          ctx.fill();
         }
       }
     }
@@ -698,8 +676,8 @@ export class ArEngine {
       lockLabel,
       `camera ${video.videoWidth}×${video.videoHeight}`,
       `${Math.round(this.fps)} fps, tracker ${this.trackMs.toFixed(1)} ms`,
-      seen && this.visualLockFresh ? `err ${this.lastReproj.toFixed(2)}px${ver ? ` · B:${ver.lockedBrackets}/4 QR:${(ver.qrScore * 100).toFixed(0)}%` : ""}` : "",
-      seen && this.visualLockFresh && ver ? `border ${(ver.borderScore * 100).toFixed(0)}% · cap ${(ver.captionScore * 100).toFixed(0)}%` : "",
+      seen && this.visualLockFresh ? `err ${this.lastReproj.toFixed(2)}px${ver ? ` · edges:${ver.visibleEdges}/4 KLT:${ver.kltInliers}` : ""}` : "",
+      seen && this.visualLockFresh && ver ? `purple ${(ver.purpleCoverage * 100).toFixed(0)}% · edge ${(ver.borderContrast * 100).toFixed(0)}%` : "",
       !this.world || !this.gyro
         ? "world lock off (no motion sensor or ?classic)"
         : this.world.degraded
