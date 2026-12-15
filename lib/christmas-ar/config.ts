@@ -62,4 +62,10 @@ export const AR = {
 
   /** How long the scene holds its place after the card is lost before it folds away, in seconds. */
   holdAfterLoss: 0.55,
+
+  /**
+   * Facebook Page post URL where customers comment with their captured AR photo.
+   * Set NEXT_PUBLIC_FACEBOOK_POST_URL in Vercel/env, or paste the post link directly below.
+   */
+  facebookPostUrl: process.env.NEXT_PUBLIC_FACEBOOK_POST_URL ?? "",
 } as const;

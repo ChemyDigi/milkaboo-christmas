@@ -23,7 +23,7 @@ const subscribePhone = (onChange: () => void) => {
 const isPhone = () => window.matchMedia(PHONE_QUERY).matches;
 /* unknown on the server: render neither version until the browser can say */
 const isPhoneOnServer = () => null;
-const subscribeNoop = () => () => {};
+const subscribeNoop = () => () => { };
 const isPreview = () => new URLSearchParams(window.location.search).has("preview");
 const isPreviewOnServer = () => false;
 
@@ -32,13 +32,13 @@ function explain(error: unknown): { title: string; detail: string } {
   if (name === "NotAllowedError" || name === "SecurityError") {
     return window.isSecureContext
       ? {
-          title: "The camera is switched off",
-          detail: "Allow camera access for this site in your browser settings, then try again.",
-        }
+        title: "The camera is switched off",
+        detail: "Allow camera access for this site in your browser settings, then try again.",
+      }
       : {
-          title: "This page needs a secure connection",
-          detail: "The camera only works over https. Open the https address of this page and try again.",
-        };
+        title: "This page needs a secure connection",
+        detail: "The camera only works over https. Open the https address of this page and try again.",
+      };
   }
   if (name === "NotFoundError" || name === "OverconstrainedError") {
     return { title: "No camera found", detail: "This device does not seem to have a camera we can use." };
@@ -50,6 +50,13 @@ function explain(error: unknown): { title: string; detail: string } {
 }
 
 const MUSIC_SRC = "/soundeffects/starostin-happy-christmas-music-644899.mp3";
+function isIosDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return (
+    /iP(hone|ad|od)/i.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  );
+}
 
 /** The Christmas card experience: a greeting, then the camera with the scene growing out of the card's edges. */
 export default function ChristmasExperience() {
@@ -61,6 +68,7 @@ export default function ChristmasExperience() {
   const [flashing, setFlashing] = useState(false);
   const [captured, setCaptured] = useState<{ url: string; blob: Blob } | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [fbGuide, setFbGuide] = useState<"closed" | "android" | "ios">("closed");
   /* how many times the card has been found since the camera opened: the greeting is for the first */
   const [finds, setFinds] = useState(0);
 
@@ -99,15 +107,23 @@ export default function ChristmasExperience() {
     }
     setCaptured(null);
     setSavedNotice(false);
+    setFbGuide("closed");
+    engine.current?.setPaused(false);
   }, []);
 
   const stop = useCallback(() => {
     run.current++;
     engine.current?.dispose();
     engine.current = null;
-    clearCapture();
+    if (capturedUrl.current) {
+      URL.revokeObjectURL(capturedUrl.current);
+      capturedUrl.current = null;
+    }
+    setCaptured(null);
+    setSavedNotice(false);
+    setFbGuide("closed");
     closeCamera(video.current);
-  }, [clearCapture]);
+  }, []);
 
   const snapPhoto = useCallback(async () => {
     const eng = engine.current;
@@ -116,11 +132,15 @@ export default function ChristmasExperience() {
     window.setTimeout(() => setFlashing(false), 180);
     const blob = await eng.capturePhoto();
     if (!blob) return;
-    clearCapture();
+    if (capturedUrl.current) {
+      URL.revokeObjectURL(capturedUrl.current);
+      capturedUrl.current = null;
+    }
     const url = URL.createObjectURL(blob);
     capturedUrl.current = url;
+    setFbGuide("closed");
     setCaptured({ url, blob });
-  }, [clearCapture]);
+  }, []);
 
   const savePhoto = useCallback(() => {
     if (!captured) return;
@@ -149,6 +169,25 @@ export default function ChristmasExperience() {
       }
     }
     savePhoto();
+  }, [captured, savePhoto]);
+
+  const commentOnFacebook = useCallback(async () => {
+    if (!captured) return;
+    if (isIosDevice()) {
+      /* On iPhone, <a download> saves to Files instead of Photos; open the native share sheet for "Save Image". */
+      setFbGuide("ios");
+      const file = new File([captured.blob], "milkaboo-christmas.jpg", { type: "image/jpeg" });
+      if (typeof navigator !== "undefined" && navigator.canShare?.({ files: [file] })) {
+        try {
+          await navigator.share({ files: [file], title: "Milka Boo Christmas AR" });
+        } catch {
+          /* user closed the share sheet — guide remains visible with fallback tip */
+        }
+      }
+      return;
+    }
+    savePhoto();
+    setFbGuide("android");
   }, [captured, savePhoto]);
 
   const start = useCallback(async () => {
@@ -224,7 +263,7 @@ export default function ChristmasExperience() {
     const retry = () => {
       audio.play().then(
         () => events.forEach((e) => window.removeEventListener(e, retry)),
-        () => {},
+        () => { },
       );
     };
     audio.play().catch(() => events.forEach((e) => window.addEventListener(e, retry)));
@@ -335,32 +374,84 @@ export default function ChristmasExperience() {
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img src={captured.url} alt="Your Milka Boo Christmas AR photo" className="xmas__capture-img" />
           </div>
-          {savedNotice && (
+          {savedNotice && fbGuide === "closed" && (
             <p className="xmas__capture-toast" role="status">Photo saved!</p>
           )}
-          <div className="xmas__capture-actions">
-            <button type="button" className="xmas__capture-btn xmas__capture-btn--ghost" onClick={clearCapture}>
-              Retake
-            </button>
-            <button type="button" className="xmas__capture-btn xmas__capture-btn--primary" onClick={savePhoto}>
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M12 3v12" />
-                <path d="m7 10 5 5 5-5" />
-                <path d="M5 20h14" />
-              </svg>
-              <span>Save</span>
-            </button>
-            {canShareFile && (
-              <button type="button" className="xmas__capture-btn xmas__capture-btn--accent" onClick={sharePhoto}>
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7" />
-                  <polyline points="16 6 12 2 8 6" />
-                  <line x1="12" y1="2" x2="12" y2="15" />
-                </svg>
-                <span>Share</span>
+          {fbGuide !== "closed" ? (
+            <div className="xmas__capture-fb-guide" role="status">
+              <p className="xmas__capture-fb-title">
+                {fbGuide === "android" ? "Photo saved to your gallery!" : "Save & comment on Facebook"}
+              </p>
+              <p className="xmas__capture-fb-desc">
+                {fbGuide === "android"
+                  ? "Open our Facebook post below, then tap the camera icon in the comments to attach your photo."
+                  : "Tap Save Image (or press & hold the photo above), then open our Facebook post and attach it in the comments."}
+              </p>
+              <div className="xmas__capture-actions">
+                <button
+                  type="button"
+                  className="xmas__capture-btn xmas__capture-btn--ghost"
+                  onClick={() => setFbGuide("closed")}
+                >
+                  Back
+                </button>
+                {AR.facebookPostUrl.trim() ? (
+                  <a
+                    href={AR.facebookPostUrl.trim()}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="xmas__capture-btn xmas__capture-btn--facebook xmas__capture-btn--grow"
+                  >
+                    <FacebookIcon />
+                    <span>Open Facebook Post</span>
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    className="xmas__capture-btn xmas__capture-btn--facebook xmas__capture-btn--grow"
+                    disabled
+                  >
+                    <FacebookIcon />
+                    <span>Facebook Post Coming Soon</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="xmas__capture-controls">
+              <button
+                type="button"
+                className="xmas__capture-btn xmas__capture-btn--facebook xmas__capture-btn--full"
+                onClick={commentOnFacebook}
+              >
+                <FacebookIcon />
+                <span>Save &amp; Comment on Facebook</span>
               </button>
-            )}
-          </div>
+              <div className="xmas__capture-actions">
+                <button type="button" className="xmas__capture-btn xmas__capture-btn--ghost" onClick={clearCapture}>
+                  Retake
+                </button>
+                <button type="button" className="xmas__capture-btn xmas__capture-btn--primary" onClick={savePhoto}>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M12 3v12" />
+                    <path d="m7 10 5 5 5-5" />
+                    <path d="M5 20h14" />
+                  </svg>
+                  <span>Save</span>
+                </button>
+                {canShareFile && (
+                  <button type="button" className="xmas__capture-btn xmas__capture-btn--accent" onClick={sharePhoto}>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7" />
+                      <polyline points="16 6 12 2 8 6" />
+                      <line x1="12" y1="2" x2="12" y2="15" />
+                    </svg>
+                    <span>Share</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -550,6 +641,14 @@ function MadeBy() {
     <p className="xmas__made">
       Made by <span aria-hidden="true">❤️</span> Alchemy
     </p>
+  );
+}
+
+function FacebookIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M13.5 21v-7.6h2.6l.4-3h-3V8.5c0-.87.24-1.46 1.5-1.46h1.6V4.36c-.28-.04-1.23-.12-2.34-.12-2.31 0-3.9 1.41-3.9 4v2.16H7.75v3h2.61V21h3.14z" />
+    </svg>
   );
 }
 
