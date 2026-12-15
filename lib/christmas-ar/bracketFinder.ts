@@ -17,7 +17,11 @@
  *
  *  Every guess is then checked the same way:
  *   1. each bracket is looked for near where the guess puts it, by sliding its expected outline
- *      over the thin-stroke map and keeping the best fit;
+ *      over the thin-stroke map and keeping the best fit. A bracket too faint for that map (the
+ *      far ones, from low down, in a phone's soft video picture) is looked for again as a pale
+ *      bar in the grey picture itself. At least two must be sharp. One may be missing altogether
+ *      (lost in the fold's shadow, or under a thumb): it is then placed where a flat card through
+ *      the other three must have it;
  *   2. the inside must match the print: the QR block in its place, clean paper beside and above
  *      it, the caption under it. This is also what tells the fold side from the reader's side;
  *   3. the whole thing must be a flat rectangle of the card's proportions as seen through a phone
@@ -54,6 +58,16 @@ export type BracketCard = {
   /** Where the guess came from. */
   source: "previous" | "ring" | "pair";
 };
+
+/**
+ * Where the four bracket corners of a flat card would be in the picture, given some points of the
+ * card that are known (card u, v and picture x, y) and a rough idea of all four. The finder cannot
+ * work this out itself (it needs the lens); the tracker lends it the means.
+ */
+export type CardCompleter = (
+  known: { u: number; v: number; x: number; y: number; weight: number }[],
+  rough: FinderPoint[],
+) => FinderPoint[] | null;
 
 type LShape = {
   /** corner, from the two arm lines */
@@ -120,6 +134,15 @@ const UNIT_SQUARE: [number, number][] = [[0, 0], [1, 0], [1, 1], [0, 1]];
 const SAME_BRACKET_PX = 4.5;
 /** Ink allowed on the lines scanned across the paper inside a bracket's corner (see locateOne). */
 const MAX_INSIDE_INK = 2;
+/** How much darker than clean paper (as a share of its brightness) the caption band must be when no letter reads as ink. */
+const TEXT_SHADE = 0.02;
+/** A faint bracket's bar must be darker than the paper beside it by this share of the paper's brightness (and at least FAINT_MIN_STEP grey levels). */
+const FAINT_STEP = 0.035;
+const FAINT_MIN_STEP = 4;
+/** An arm shorter than this many pixels is too small to look for as a faint bar. */
+const FAINT_MIN_ARM = 4;
+/** A second place that fits a faint bracket this well, compared with the best, makes the reading ambiguous. */
+const FAINT_RIVAL = 0.7;
 /** A bracket nearer than this to the edge of the picture is not read. */
 const EDGE_MARGIN = 6;
 
@@ -147,6 +170,9 @@ export class BracketFinder {
   private comp = new Int32Array(0);
   private moments = new Float64Array(CUT_BINS * 6);
   private fits = new Float32Array(3 * 4096);
+  private faintFits = new Float32Array(129 * 129);
+  /** Set by the tracker: lets the finder place a bracket it cannot see from the three it can. */
+  complete: CardCompleter | null = null;
   /** The card as last reported, while it is being followed, and how far each bracket had moved. */
   private last: BracketCard | null = null;
   private lastMove: FinderPoint[] | null = null;
@@ -265,6 +291,7 @@ export class BracketFinder {
   private follow(previous: number[], reach: number): BracketCard | null {
     const last = this.last;
     const located = this.locateBrackets(previous, reach);
+    this.locateFaintOnes(located, previous, reach);
     let count = located.filter((l) => l.found).length;
     if (count < 3) return null;
     const before = last ? last.vertices : BRACKET_UV.map(([u, v]) => applyH(previous, u, v));
@@ -300,7 +327,8 @@ export class BracketFinder {
       if (!move) return null;
       const want = applyAffine(move, before[missing]);
       /* look once more, just there */
-      const again = this.locateOne(missing, previous, want, 3.5);
+      let again = this.locateOne(missing, previous, want, 3.5);
+      if (!again.found) again = this.locateFaint(missing, previous, want, 3.5);
       located[missing] = again.found ? again : { p: want, found: false };
       if (again.found) count = 4;
     }
@@ -437,20 +465,36 @@ export class BracketFinder {
     const loose = this.inkShare(H0, q.u0, q.u1, q.v0, q.v1, 6, 6);
     if (loose >= 0 && loose < 0.15) return null;
 
-    /* To be found in the first place the card must show all four brackets (the screen asks for
-       exactly that). One hidden bracket is coped with once the card is being followed. */
     let located = this.locateBrackets(H0, reach);
-    if (located.some((l) => !l.found)) return null;
-    let H = homographyFrom4(BRACKET_UV, located.map((l) => l.p));
-    if (!H) return null;
-    /* second look with the better estimate and a short reach, to steady the first */
-    located = this.locateBrackets(H, Math.min(reach, 4));
-    if (located.some((l) => !l.found)) return null;
-    H = homographyFrom4(BRACKET_UV, located.map((l) => l.p));
+    /* Seen from low down the far two may be too faint for the thin-stroke map: at least two must
+       be sharp, the others may be read as faint bars in the grey picture. One may be missing
+       altogether (lost in the shadow of the fold, or under a thumb) if the other three and the
+       print inside carry the card by themselves. */
+    if (this.locateFaintOnes(located, H0, reach) < 2) return null;
+    let missing = located.filter((l) => !l.found).length;
+    if (missing > 1) return null;
+    if (missing === 1) {
+      /* the guess was only rough: carry its fourth corner along with the three that were found */
+      const m = located.findIndex((l) => !l.found), others = [0, 1, 2, 3].filter((k) => k !== m);
+      const move = affineFrom3(others.map((k) => applyH(H0, BRACKET_UV[k][0], BRACKET_UV[k][1])), others.map((k) => located[k].p));
+      if (!move) return null;
+      located[m] = { p: applyAffine(move, located[m].p), found: false };
+    } else {
+      const H1 = homographyFrom4(BRACKET_UV, located.map((l) => l.p));
+      if (!H1) return null;
+      /* second look with the better estimate and a short reach, to steady the first */
+      located = this.locateBrackets(H1, Math.min(reach, 4));
+      if (this.locateFaintOnes(located, H1, Math.min(reach, 4)) < 2) return null;
+      missing = located.filter((l) => !l.found).length;
+      if (missing > 1) return null;
+    }
+    if (missing === 1 && !this.placeFourth(located)) return null;
+    const allSeen = located.every((l) => l.found);
+    const H = homographyFrom4(BRACKET_UV, located.map((l) => l.p));
     if (!H || !this.plausibleRectangle(H)) return null;
 
     const inside = this.scoreInside(H);
-    if (!inside) return null;
+    if (!inside || (!allSeen && inside.score < 0.8)) return null;
     /* the QR block must be where the four corners say it is, and the caption under it */
     const centre = this.findQrCentre(H);
     if (!centre || inside.textInk < 0.03) return null;
@@ -459,13 +503,44 @@ export class BracketFinder {
     if (Math.hypot(centre.x - expected.x, centre.y - expected.y) > Math.max(2.5, qrSpan * 0.3)) return null;
     return {
       vertices: located.map((l) => l.p) as Quad,
-      seen: [true, true, true, true],
+      seen: located.map((l) => l.found) as [boolean, boolean, boolean, boolean],
       H,
-      qrCentre: null,
+      qrCentre: allSeen ? null : centre,
       ...inside,
-      arms: 8,
+      arms: located.filter((l) => l.found).length * 2,
       source,
     };
+  }
+
+  /**
+   * Three brackets are in hand and one is not. A flat card seen through the lens leaves only one
+   * place for the fourth: it is looked for just there, sharp or faint, and if it still does not
+   * show it is put there unseen. False if no such place can be worked out.
+   */
+  private placeFourth(located: Located[]): boolean {
+    if (!this.complete) return false;
+    const m = located.findIndex((l) => !l.found);
+    const rough = located.map((l) => l.p);
+    const roughH = homographyFrom4(BRACKET_UV, rough);
+    if (!roughH) return false;
+    const known = located
+      .map((l, k) => ({ u: BRACKET_UV[k][0], v: BRACKET_UV[k][1], x: l.p.x, y: l.p.y, weight: 1 }))
+      .filter((_, k) => k !== m);
+    const qr = this.findQrCentre(roughH);
+    if (qr) known.push({ u: (D.qr.u0 + D.qr.u1) / 2, v: (D.qr.v0 + D.qr.v1) / 2, x: qr.x, y: qr.y, weight: 0.5 });
+    const four = this.complete(known, rough);
+    if (!four) return false;
+    const span = Math.hypot(rough[2].x - rough[0].x, rough[2].y - rough[0].y);
+    const at = four[m];
+    if (!(Math.hypot(at.x - rough[m].x, at.y - rough[m].y) < span * 0.3)) return false;
+    const placed = located.map((l, k) => (k === m ? at : l.p));
+    const H = homographyFrom4(BRACKET_UV, placed);
+    if (!H) return false;
+    const near = Math.max(4, span * 0.03);
+    let seen = this.locateOne(m, H, at, near);
+    if (!seen.found) seen = this.locateFaint(m, H, at, near);
+    located[m] = seen.found ? seen : { p: at, found: false };
+    return true;
   }
 
   /**
@@ -655,6 +730,108 @@ export class BracketFinder {
     const out: Located[] = [];
     for (let b = 0; b < 4; b++) out.push(this.locateOne(b, H, null, reach));
     return out;
+  }
+
+  /** Looks again, as faint bars in the grey picture, for the brackets the thin-stroke map did not show. */
+  private locateFaintOnes(located: Located[], H: number[], reach: number): number {
+    let sharp = 0;
+    for (let b = 0; b < 4; b++) {
+      if (located[b].found) { sharp++; continue; }
+      const faint = this.locateFaint(b, H, null, reach);
+      if (faint.found) located[b] = faint;
+    }
+    return sharp;
+  }
+
+  /**
+   * Finds a bracket too faint for the thin-stroke map. From low down, in a phone's soft video
+   * picture, the two far brackets are pale bars less than a pixel thick: no single pixel of them
+   * is clearly darker than the paper, but the whole bar, averaged along its length, is. So the
+   * bracket's outline is slid over the grey picture itself, and a place is kept when each arm
+   *  - is darker along its centre line than the paper a couple of pixels to either side, and
+   *  - stops: just past both of its ends there is paper again. (That is what tells it from the
+   *    fold, a ruled line or the edge of the sheet, which run on.)
+   * The best such place wins, unless a second place some way off fits nearly as well.
+   */
+  private locateFaint(b: number, H: number[], centre: FinderPoint | null, reach: number): Located {
+    const { w, h, gray, white, rx0, ry0, rx1, ry1 } = this;
+    const R = Math.ceil(reach);
+    const [u, v] = BRACKET_UV[b];
+    const du = D.brackets[b].du * D.bracketArmU, dv = D.brackets[b].dv * D.bracketArmV;
+    const h0 = applyH(H, u, v);
+    const ha = applyH(H, u + du, v), hb = applyH(H, u, v + dv);
+    const p0 = centre ?? h0;
+    const none: Located = { p: p0, found: false };
+    const ax = ha.x - h0.x, ay = ha.y - h0.y, bx = hb.x - h0.x, by = hb.y - h0.y;
+    const la = Math.hypot(ax, ay), lb = Math.hypot(bx, by);
+    /* each arm long enough to be looked for: direction, length, how far to the side "beside it"
+       is (clear of the stroke's own width), and how far the other arm's stroke reaches past the corner */
+    const strokePerArm = D.bracketStrokeU / D.bracketArmU;
+    const arms: { tx: number; ty: number; len: number; off: number; heel: number; n: number }[] = [];
+    if (la >= FAINT_MIN_ARM) arms.push({ tx: ax / la, ty: ay / la, len: la, off: Math.max(2, lb * strokePerArm * 0.5 + 1.6), heel: la * strokePerArm * 0.5, n: Math.max(4, Math.min(12, Math.round(la / 1.2))) });
+    if (lb >= FAINT_MIN_ARM) arms.push({ tx: bx / lb, ty: by / lb, len: lb, off: Math.max(2, la * strokePerArm * 0.5 + 1.6), heel: lb * strokePerArm * 0.5, n: Math.max(4, Math.min(12, Math.round(lb / 1.2))) });
+    if (arms.length === 0) return none;
+    const margin = Math.max(la, lb) + 8;
+    const side = 2 * R + 1;
+    if (side * side > this.faintFits.length) return none;
+    const fits = this.faintFits;
+    let best = 0, bestDx = 0, bestDy = 0;
+    for (let dy = -R; dy <= R; dy++) {
+      for (let dx = -R; dx <= R; dx++) {
+        const at = (dy + R) * side + dx + R;
+        fits[at] = 0;
+        if (dx * dx + dy * dy > reach * reach + 1) continue;
+        const cx = p0.x + dx, cy = p0.y + dy;
+        if (cx < rx0 + margin || cy < ry0 + margin || cx >= rx1 - margin || cy >= ry1 - margin) continue;
+        if (cx < margin || cy < margin || cx >= w - margin || cy >= h - margin) continue;
+        const paper = white[Math.round(cy) * w + Math.round(cx)];
+        if (paper < MIN_PAPER) continue;
+        const need = Math.max(FAINT_MIN_STEP, paper * FAINT_STEP);
+        let score = 0;
+        for (const arm of arms) {
+          const { tx, ty, len, off, heel, n } = arm;
+          const nx = -ty, ny = tx;
+          let on = 0, one = 0, two = 0;
+          for (let k = 0; k < n; k++) {
+            const t = (0.3 + (0.65 * k) / (n - 1)) * len;
+            const x = cx + tx * t, y = cy + ty * t;
+            on += bilinear(gray, w, x, y);
+            one += bilinear(gray, w, x + nx * off, y + ny * off);
+            two += bilinear(gray, w, x - nx * off, y - ny * off);
+          }
+          on /= n; one /= n; two /= n;
+          const beside = (one + two) / 2, step = beside - on;
+          if (step < need || one - on < need * 0.6 || two - on < need * 0.6 || beside < paper * FLAT_RATIO * 0.95) { score = 0; break; }
+          /* past the far end, and past the corner, the line must not go on */
+          const far = (bilinear(gray, w, cx + tx * (len + 2.5), cy + ty * (len + 2.5)) + bilinear(gray, w, cx + tx * (len + 4.5), cy + ty * (len + 4.5))) / 2;
+          const near = (bilinear(gray, w, cx - tx * (heel + 2.5), cy - ty * (heel + 2.5)) + bilinear(gray, w, cx - tx * (heel + 4.5), cy - ty * (heel + 4.5))) / 2;
+          if (far - on < step * 0.55 || near - on < step * 0.55) { score = 0; break; }
+          score += step * len;
+        }
+        if (score <= 0) continue;
+        fits[at] = score;
+        if (score > best) { best = score; bestDx = dx; bestDy = dy; }
+      }
+    }
+    if (best <= 0) return none;
+    /* one clear place, or none */
+    let sx = 0, sy = 0, sw = 0;
+    for (let dy = -R; dy <= R; dy++) {
+      for (let dx = -R; dx <= R; dx++) {
+        const f = fits[(dy + R) * side + dx + R];
+        if (f <= 0) continue;
+        const d = Math.hypot(dx - bestDx, dy - bestDy);
+        if (d > 3.5) {
+          if (f >= best * FAINT_RIVAL) return none;
+        } else if (d <= 1.5) {
+          sx += f * dx; sy += f * dy; sw += f;
+        }
+      }
+    }
+    const fx = p0.x + sx / sw, fy = p0.y + sy / sw;
+    const edge = Math.max(EDGE_MARGIN, Math.min(la, lb) * 0.5);
+    if (fx < edge || fy < edge || fx > w - 1 - edge || fy > h - 1 - edge) return none;
+    return { p: { x: fx, y: fy }, found: true };
   }
 
   /**
@@ -1110,6 +1287,27 @@ export class BracketFinder {
     return total >= nu * nv * 0.7 ? hit / total : -1;
   }
 
+  /** Mean darkness of a patch of the card against the paper's own brightness there (0 = bare paper); -1 if mostly off the picture. */
+  private shade(H: number[], u0: number, u1: number, v0: number, v1: number, nu: number, nv: number): number {
+    const { w, gray, white, rx0, ry0, rx1, ry1 } = this;
+    let sum = 0, total = 0;
+    for (let j = 0; j < nv; j++) {
+      const v = v0 + ((j + 0.5) / nv) * (v1 - v0);
+      for (let i = 0; i < nu; i++) {
+        const u = u0 + ((i + 0.5) / nu) * (u1 - u0);
+        const d = H[6] * u + H[7] * v + H[8];
+        const x = Math.round((H[0] * u + H[1] * v + H[2]) / d), y = Math.round((H[3] * u + H[4] * v + H[5]) / d);
+        if (x < rx0 || y < ry0 || x >= rx1 || y >= ry1) continue;
+        const paper = white[y * w + x];
+        if (paper < MIN_PAPER) continue;
+        total++;
+        const dark = (paper - gray[y * w + x]) / paper;
+        if (dark > 0) sum += dark;
+      }
+    }
+    return total >= nu * nv * 0.7 ? sum / total : -1;
+  }
+
   private scoreInside(H: number[]): { score: number; qrInk: number; textInk: number; cleanInk: number } | null {
     const q = D.qr;
     const qw = q.u1 - q.u0, qh = q.v1 - q.v0;
@@ -1139,7 +1337,19 @@ export class BracketFinder {
     const cleanInk = Math.max(...cleans);
     if (cleanInk > 0.16) return null;
     const t = D.text;
-    const textInk = Math.max(0, this.inkShare(H, t.u0 + 0.04, t.u1 - 0.04, t.v0, t.v1, 24, 6));
+    let textInk = Math.max(0, this.inkShare(H, t.u0 + 0.04, t.u1 - 0.04, t.v0, t.v1, 24, 6));
+    if (textInk < 0.06) {
+      /* In a soft picture, or from low down, the caption's thin letters blur into a grey band
+         with no pixel dark enough to count as ink. The band as a whole is still darker than the
+         clean paper beside the QR block and below the caption: that counts as the caption too. */
+      const band = this.shade(H, t.u0 + 0.04, t.u1 - 0.04, t.v0, t.v1, 24, 6);
+      const clean = Math.max(
+        this.shade(H, 0.18, 0.82, 0.74, 0.88, 16, 5),
+        this.shade(H, q.u0 - qw * 1.3, q.u0 - qw * 0.25, q.v0, q.v1, 8, 8),
+        this.shade(H, q.u1 + qw * 0.25, q.u1 + qw * 1.3, q.v0, q.v1, 8, 8),
+      );
+      if (band >= 0 && clean >= 0 && band - clean >= TEXT_SHADE) textInk = Math.max(textInk, Math.min(0.06, (band - clean) * 2));
+    }
     const score =
       0.5 * Math.min(1, qrInk / 0.4) +
       0.3 * Math.max(0, 1 - cleanInk / 0.16) +

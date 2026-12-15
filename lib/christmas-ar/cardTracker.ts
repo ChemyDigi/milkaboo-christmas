@@ -26,6 +26,7 @@
  */
 
 import { CARD_DESIGN, uvToCardXY } from "./cardDesign";
+import { BracketFinder, applyH, homographyFrom4 } from "./bracketFinder";
 
 export type Point = { x: number; y: number };
 
@@ -121,6 +122,9 @@ const MAX_AREA_FRACTION = 1.95;
 const MIN_ASPECT = 0.44;
 const MAX_ASPECT = 0.90;
 const MAX_KLT_POINTS = 40;
+/** How far a flat rigid card may miss the measured bracket corners: pixels, or this share of its width. */
+const MIN_BRACKET_MISS = 3;
+const BRACKET_MISS_SHARE = 0.03;
 const KLT_WIN_RAD = 3; /* 7x7 Lucas-Kanade window */
 
 type Correspondence = {
@@ -204,6 +208,10 @@ export class CardDetector {
   /* persistent tracking state */
   private kltPoints: KltPoint[] = [];
   private lastPose: CardPose | null = null;
+  /** Finds the scene half by its four printed brackets and checks it against the print. */
+  private finder = new BracketFinder();
+  /** Card (u, v) to picture homography of the last frame the card was seen in. */
+  private lastCardH: number[] | null = null;
 
   private resize(w: number, h: number) {
     if (w === this.w && h === this.h) return;
@@ -264,31 +272,31 @@ export class CardDetector {
     const targetAspect = lockedAspect ?? DESIGN_ASPECT;
 
     let result: DetectionResult | null = null;
-
-    /* Stage 1: fast hybrid KLT optical flow + 4-L-bracket + 3-QR-finder temporal tracking (~1.1 ms) */
-    if (previous && this.hasPrevGray) {
-      result = this.trackCard(previous, focal, px, py, targetAspect, allowCloseUp);
-    } else if (!previous) {
+    if (!previous) {
       this.kltPoints = [];
       this.lastPose = null;
+      this.lastCardH = null;
     }
 
-    /* Stage 2A: QR-Cluster + 4-Bold-L-Bracket Star Finder (~1.2 ms — works on pure white tables,
-       12°–90° low grazing angles, heavy glare/blur, finger occlusion, and ANY background!) */
-    if (!result) {
-      result = this.detectByQrClusterAndBrackets(focal, px, py, previous, targetAspect, allowCloseUp);
-    }
+    /* Stage 1: the card's own four corner brackets, checked against the print (bracketFinder.ts).
+       This is the only way the card is ever found, and the normal way it is followed: each frame is
+       measured afresh, so nothing can drift, and nothing but the printed scene half can pass. */
+    result = this.detectByBrackets(focal, px, py, previous, targetAspect);
 
-    /* Stage 2B: direct 1:1:3:1:1 QR finder scanner fallback */
-    if (!result) {
-      result = this.detectByQrFinders(focal, px, py, previous, targetAspect, allowCloseUp);
+    /* Stage 2, only while already following, and only when the brackets cannot all be in the
+       picture: a close-up, or Lock mode. Then optical flow on the card's print carries on from where
+       stage 1 left off. With the whole card in view it is not used: if the brackets cannot be read
+       there (blur, a hand in the way), flow, which has no idea what it is looking at, would sooner
+       or later carry the scene off onto the table. Reporting nothing lets the engine hold the scene
+       where it is until the card is read again. */
+    if (!result && previous && this.hasPrevGray) {
+      const offPicture = previous.some((c) => c.x < 2 || c.y < 2 || c.x > w - 3 || c.y > h - 3);
+      if (allowCloseUp || offPicture) {
+        result = this.trackCard(previous, focal, px, py, targetAspect, allowCloseUp);
+        if (result) this.lastCardH = uvToScreenHomography(result.corners);
+      }
     }
-
-    /* Stage 2C: low-angle perspective edge-quad fallback */
-    if (!result) {
-      this.computeGradients();
-      result = this.detectByEdgeQuad(focal, px, py, previous, targetAspect, allowCloseUp);
-    }
+    if (!result) this.lastCardH = null;
 
     this.hasPrevGray = true;
     if (result) {
@@ -314,6 +322,107 @@ export class CardDetector {
       }
     }
     return result;
+  }
+
+  /* ==========================================================================
+   * Stage 1: the four printed brackets
+   * ========================================================================== */
+
+  private detectByBrackets(
+    focal: number,
+    px: number,
+    py: number,
+    previous: CardCorners | null,
+    aspect: number,
+  ): DetectionResult | null {
+    /* The finder reads the print; where a flat card must lie through this lens is worked out
+       here. With three brackets read, that tells it where the fourth has to be. */
+    this.finder.complete = (known, rough) => {
+      const H = homographyFrom4(CARD_DESIGN.brackets.map((b) => [b.u, b.v] as [number, number]), rough);
+      if (!H) return null;
+      const around = [applyH(H, 0, 0), applyH(H, 1, 0), applyH(H, 1, 1), applyH(H, 0, 1)] as CardCorners;
+      const flat = solveCardPoseBothWays(known, around, focal, px, py, aspect, null);
+      if (!flat) return null;
+      const placed: Point[] = [];
+      for (const b of CARD_DESIGN.brackets) {
+        const [X, Y] = uvToCardXY(b.u, b.v, aspect);
+        const cz = flat.position[2] + flat.right[2] * X + flat.up[2] * Y;
+        if (cz <= 0.08) return null;
+        placed.push({
+          x: (focal * (flat.position[0] + flat.right[0] * X + flat.up[0] * Y)) / cz + px,
+          y: (focal * (flat.position[1] + flat.right[1] * X + flat.up[1] * Y)) / cz + py,
+        });
+      }
+      return placed;
+    };
+    const card = this.finder.find(this.gray, this.w, this.h, focal, previous ? this.lastCardH : null);
+    if (!card) return null;
+
+    /* pose from the bracket corners. One that was not seen (a thumb on it) was carried along with
+       the other three and counts for less; the centre of the QR block, in plain view, backs it up. */
+    const corrs: Correspondence[] = card.vertices.map((p, i) => ({
+      u: CARD_DESIGN.brackets[i].u,
+      v: CARD_DESIGN.brackets[i].v,
+      x: p.x,
+      y: p.y,
+      weight: card.seen[i] ? 1 : 0.5,
+    }));
+    if (card.qrCentre) {
+      const q = CARD_DESIGN.qr;
+      corrs.push({ u: (q.u0 + q.u1) / 2, v: (q.v0 + q.v1) / 2, x: card.qrCentre.x, y: card.qrCentre.y, weight: 0.5 });
+    }
+    const outer = [applyH(card.H, 0, 0), applyH(card.H, 1, 0), applyH(card.H, 1, 1), applyH(card.H, 0, 1)] as CardCorners;
+    const pose = solveCardPoseBothWays(corrs, outer, focal, px, py, aspect, previous ? this.lastPose : null);
+    /* A card held in the hand is often bowed, and the lens is only roughly known, so a rigid flat
+       card can miss the bracket corners by a few percent of its size. More than that is wrong. */
+    const cardSpan = Math.hypot(outer[1].x - outer[0].x, outer[1].y - outer[0].y) + Math.hypot(outer[2].x - outer[3].x, outer[2].y - outer[3].y);
+    const maxMiss = Math.max(MIN_BRACKET_MISS, cardSpan * 0.5 * BRACKET_MISS_SHARE);
+    if (!pose || pose.reprojError > maxMiss || pose.position[2] < 0.14 || pose.position[2] > 8) return null;
+    const corners = projectCardCornersSafe(pose, aspect, focal, px, py);
+    if (!corners) return null;
+
+    const paper = this.samplePaperSurface(corners) ?? this.samplePaperSurface(outer);
+    if (!paper || paper.luma < 28) return null;
+
+    this.lastCardH = card.H;
+    /* the print's keypoints ride along exactly, ready for the moment flow has to take over */
+    for (const kp of this.kltPoints) {
+      const q = applyH(card.H, kp.u, kp.v);
+      kp.x = q.x;
+      kp.y = q.y;
+    }
+    this.kltPoints = this.kltPoints.filter((kp) => kp.x >= 4 && kp.y >= 4 && kp.x < this.w - 4 && kp.y < this.h - 4);
+
+    const seenCount = card.seen.filter(Boolean).length;
+    const confidence = Math.min(1, card.score * 0.6 + (card.arms / 8) * 0.25 + (seenCount / 4) * 0.15);
+    const anchors = corners.map((c, i) => ({
+      x: c.x,
+      y: c.y,
+      confidence: card.seen[i] ? confidence : confidence * 0.6,
+      status: card.seen[i] ? ("locked" as const) : ("imagined" as const),
+    })) as CardAnchors;
+    return {
+      corners,
+      anchors,
+      pose,
+      mode: previous ? "tracked" : "detected",
+      confidence,
+      light: this.estimateEnvironment(corners, paper),
+      fiducials: {
+        keypoints: [],
+        brackets: card.vertices.map((p, i) => (card.seen[i] ? { x: p.x, y: p.y } : null)),
+        qrFinders: [],
+        verification: {
+          total: confidence,
+          bracketCount: seenCount,
+          qrScore: Math.min(1, card.qrInk / 0.4),
+          textScore: Math.min(1, card.textInk / 0.06),
+          borderScore: Math.max(0, 1 - card.cleanInk / 0.16),
+          kltInliers: this.kltPoints.length,
+          visibleEdges: seenCount,
+        },
+      },
+    };
   }
 
   /* ==========================================================================
@@ -2703,6 +2812,7 @@ function projectCardCornersSafe(pose: CardPose, aspect: number, focal: number, p
   return out as CardCorners;
 }
 
+
 export function solveCardPose(
   corners: CardCorners,
   focal: number,
@@ -2851,6 +2961,61 @@ function solveCardPoseMultiPoint(
     aspect: rawAspect,
     reprojError: Math.sqrt(curErr2 / totalW),
   };
+}
+
+/**
+ * Pose of the card from a handful of its printed points, tried from several starting tilts.
+ *
+ * A flat card fits two poses almost equally well: the true one and its mirror image, tilted the
+ * other way about the line of sight; and exactly between the two the fit is level, so a solver
+ * started there (which is where a plain read of the outline starts it, whenever the perspective is
+ * weak) goes nowhere. So it is started from the plain reading, from its mirror image, and tilted
+ * either way about each of the card's own axes, and the best fit is kept. When the two mirror poses
+ * fit equally well (small card, weak perspective) the one near the last pose wins, or failing that
+ * the one lying like a card on a table seen from above rather than like one stuck to a ceiling.
+ */
+function solveCardPoseBothWays(
+  corrs: Correspondence[],
+  initCorners: CardCorners,
+  focal: number,
+  px: number,
+  py: number,
+  aspect: number,
+  last: CardPose | null,
+): CardPose | null {
+  const first = solveCardPoseMultiPoint(corrs, initCorners, focal, px, py, aspect);
+  if (!first) return null;
+  const d = normalise(first.position);
+  const mirror = (v: V3): V3 => {
+    const k = 2 * (v[0] * d[0] + v[1] * d[1] + v[2] * d[2]);
+    return [v[0] - k * d[0], v[1] - k * d[1], v[2] - k * d[2]];
+  };
+  const starts: CardPose[] = [];
+  const startFrom = (right: V3, up: V3) => starts.push({ ...first, right, up, normal: normalise(cross(right, up)) });
+  startFrom(mirror(first.right), mirror(first.up));
+  /* how far the outline's proportions are from the card's says how far it is tilted, not which way */
+  const squash = Math.min(aspect / first.aspect, first.aspect / aspect);
+  const tilt = Math.max(0.2, Math.acos(Math.min(1, squash)));
+  for (const axis of [first.up, first.right]) {
+    for (const sign of [1, -1]) {
+      const turn = scale(axis, sign * tilt);
+      startFrom(rotateRodrigues(first.right, turn), rotateRodrigues(first.up, turn));
+    }
+  }
+  const found: CardPose[] = [first];
+  for (const start of starts) {
+    const pose = solveCardPoseMultiPoint(corrs, initCorners, focal, px, py, aspect, start);
+    if (pose) found.push(pose);
+  }
+  found.sort((p, q) => p.reprojError - q.reprojError);
+  const better = found[0];
+  const dot = (p: CardPose, q: CardPose) => p.normal[0] * q.normal[0] + p.normal[1] * q.normal[1] + p.normal[2] * q.normal[2];
+  /* the best fit that is a different pose, not the same one reached again */
+  const worse = found.find((p) => dot(p, better) < 0.995);
+  if (!worse || worse.reprojError > better.reprojError * 1.6 + 0.12) return better;
+  if (last) return dot(better, last) >= dot(worse, last) - 0.02 ? better : worse;
+  /* camera space has y down: a card on a table seen from above faces up the picture */
+  return better.normal[1] <= worse.normal[1] + 0.05 ? better : worse;
 }
 
 function solveLinear6(A: Float64Array, b: Float64Array): Float64Array | null {
