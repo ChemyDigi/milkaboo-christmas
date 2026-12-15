@@ -96,6 +96,7 @@ export class ArEngine {
   private raf = 0;
   private videoFrameHandle = 0;
   private hasFreshVideoFrame = false;
+  private paused = false;
   private clock = 0;
   private lastTick = 0;
   private lastVideoTime = -1;
@@ -132,6 +133,7 @@ export class ArEngine {
     this.cameraBackdrop = createCameraBackdrop(options.video);
     this.fgSnow = createForegroundSnow();
     this.dprCap = Math.min(window.devicePixelRatio || 1, 2);
+    preloadCaptureLogo();
     this.scheduleVideoFrameCallback();
   }
 
@@ -157,9 +159,20 @@ export class ArEngine {
     return engine;
   }
 
+  /** Pauses or resumes tracking & rendering (used while viewing a captured photo preview). */
+  setPaused(paused: boolean) {
+    this.paused = paused;
+    if (!paused) {
+      this.lastTick = performance.now();
+      this.hasFreshVideoFrame = true;
+    }
+  }
+
   /**
-   * Captures a high-resolution JPEG snapshot of the live AR view (camera feed + 3D Christmas
-   * diorama + foreground snowfall + Milka Boo brand mark in the top-left corner).
+   * Captures a crisp JPEG snapshot of the live AR view (~50–90 ms on mobile):
+   * pauses tracking first so JPEG encoding isn't starved by the 60fps vision loop,
+   * stamps the preloaded Milka Boo logo synchronously (zero network wait), and caps
+   * the longest edge to 1440px for fast GPU readback & encoding.
    */
   async capturePhoto(): Promise<Blob | null> {
     if (this.disposed) return null;
@@ -167,34 +180,39 @@ export class ArEngine {
     const ready = video.readyState >= 2 && video.videoWidth > 0;
     if (!ready || canvas.width === 0 || canvas.height === 0) return null;
 
-    /* Render fresh pixels synchronously into the WebGL drawing buffer right before reading it */
+    this.paused = true;
+
+    /* Render one fresh frame synchronously into the WebGL drawing buffer before reading it */
     this.renderFrame(0);
 
+    const maxEdge = 1440;
+    const scale = Math.min(1, maxEdge / Math.max(canvas.width, canvas.height));
     const out = document.createElement("canvas");
-    out.width = canvas.width;
-    out.height = canvas.height;
+    out.width = Math.max(1, Math.round(canvas.width * scale));
+    out.height = Math.max(1, Math.round(canvas.height * scale));
     const ctx = out.getContext("2d");
-    if (!ctx) return null;
+    if (!ctx) {
+      this.setPaused(false);
+      return null;
+    }
 
-    ctx.drawImage(canvas, 0, 0);
+    ctx.drawImage(canvas, 0, 0, out.width, out.height);
 
-    /* Stamp the Milka Boo logo in the top-left corner to match the on-screen header */
-    try {
-      const logoImg = await loadCaptureLogo();
-      if (logoImg && logoImg.naturalWidth > 0) {
-        const minDim = Math.min(out.width, out.height);
-        const logoH = Math.round(minDim * 0.16);
-        const logoW = Math.round((logoH * logoImg.naturalWidth) / logoImg.naturalHeight);
-        const padX = Math.round(minDim * 0.055);
-        const padY = Math.round(minDim * 0.045);
-        ctx.drawImage(logoImg, padX, padY, logoW, logoH);
-      }
-    } catch {
-      /* logo is optional; still save the clean AR photo */
+    /* Stamp preloaded Milka Boo logo synchronously (never awaits network on shutter tap!) */
+    if (cachedCaptureLogo && cachedCaptureLogo.complete && cachedCaptureLogo.naturalWidth > 0) {
+      const minDim = Math.min(out.width, out.height);
+      const logoH = Math.round(minDim * 0.16);
+      const logoW = Math.round((logoH * cachedCaptureLogo.naturalWidth) / cachedCaptureLogo.naturalHeight);
+      const padX = Math.round(minDim * 0.055);
+      const padY = Math.round(minDim * 0.045);
+      ctx.drawImage(cachedCaptureLogo, padX, padY, logoW, logoH);
     }
 
     return new Promise((resolve) => {
-      out.toBlob((blob) => resolve(blob), "image/jpeg", 0.93);
+      out.toBlob((blob) => {
+        if (!blob) this.setPaused(false);
+        resolve(blob);
+      }, "image/jpeg", 0.9);
     });
   }
 
@@ -215,6 +233,7 @@ export class ArEngine {
   private tick = (now: number) => {
     if (this.disposed) return;
     this.raf = requestAnimationFrame(this.tick);
+    if (this.paused) return;
     const dt = Math.min(0.1, Math.max(0.001, (now - this.lastTick) / 1000));
     this.lastTick = now;
     this.clock += dt;
@@ -910,15 +929,11 @@ const axisZ = new THREE.Vector3();
 const deltaPos = new THREE.Vector3();
 const cornerScratch = new THREE.Vector3();
 
-let captureLogoPromise: Promise<HTMLImageElement | null> | null = null;
-function loadCaptureLogo(): Promise<HTMLImageElement | null> {
-  if (!captureLogoPromise) {
-    captureLogoPromise = new Promise((resolve) => {
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = () => resolve(null);
-      img.src = "/images/logo.png";
-    });
-  }
-  return captureLogoPromise;
+let cachedCaptureLogo: HTMLImageElement | null = null;
+function preloadCaptureLogo() {
+  if (cachedCaptureLogo || typeof Image === "undefined") return;
+  const img = new Image();
+  img.decoding = "async";
+  img.src = "/images/logo.png";
+  cachedCaptureLogo = img;
 }

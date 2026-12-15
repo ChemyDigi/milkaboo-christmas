@@ -97,15 +97,21 @@ export default function ChristmasExperience() {
     }
     setCaptured(null);
     setSavedNotice(false);
+    engine.current?.setPaused(false);
   }, []);
 
   const stop = useCallback(() => {
     run.current++;
     engine.current?.dispose();
     engine.current = null;
-    clearCapture();
+    if (capturedUrl.current) {
+      URL.revokeObjectURL(capturedUrl.current);
+      capturedUrl.current = null;
+    }
+    setCaptured(null);
+    setSavedNotice(false);
     closeCamera(video.current);
-  }, [clearCapture]);
+  }, []);
 
   const snapPhoto = useCallback(async () => {
     const eng = engine.current;
@@ -114,11 +120,14 @@ export default function ChristmasExperience() {
     window.setTimeout(() => setFlashing(false), 180);
     const blob = await eng.capturePhoto();
     if (!blob) return;
-    clearCapture();
+    if (capturedUrl.current) {
+      URL.revokeObjectURL(capturedUrl.current);
+      capturedUrl.current = null;
+    }
     const url = URL.createObjectURL(blob);
     capturedUrl.current = url;
     setCaptured({ url, blob });
-  }, [clearCapture]);
+  }, []);
 
   const savePhoto = useCallback(() => {
     if (!captured) return;
