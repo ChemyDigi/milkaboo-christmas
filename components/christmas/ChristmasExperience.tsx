@@ -55,8 +55,10 @@ export default function ChristmasExperience() {
   const preview = useSyncExternalStore(subscribeNoop, isPreview, isPreviewOnServer);
   const [phase, setPhase] = useState<Phase>({ name: "intro" });
   const [tracking, setTracking] = useState<TrackingState>("searching");
-  const [locked, setLocked] = useState(false);
   const [debug, setDebug] = useState(false);
+  const [flashing, setFlashing] = useState(false);
+  const [captured, setCaptured] = useState<{ url: string; blob: Blob } | null>(null);
+  const [savedNotice, setSavedNotice] = useState(false);
   /* how many times the card has been found since the camera opened: the greeting is for the first */
   const [finds, setFinds] = useState(0);
 
@@ -65,7 +67,7 @@ export default function ChristmasExperience() {
   const previewCanvas = useRef<HTMLCanvasElement>(null);
   const debugCanvas = useRef<HTMLCanvasElement>(null);
   const engine = useRef<ArEngine | null>(null);
-  const pinchStart = useRef<{ dist: number; zoom: number } | null>(null);
+  const capturedUrl = useRef<string | null>(null);
   /* bumps on every start and stop, so a start that finishes late can tell it has been overtaken */
   const run = useRef(0);
 
@@ -88,45 +90,64 @@ export default function ChristmasExperience() {
     };
   }, [preview]);
 
+  const clearCapture = useCallback(() => {
+    if (capturedUrl.current) {
+      URL.revokeObjectURL(capturedUrl.current);
+      capturedUrl.current = null;
+    }
+    setCaptured(null);
+    setSavedNotice(false);
+  }, []);
+
   const stop = useCallback(() => {
     run.current++;
     engine.current?.dispose();
     engine.current = null;
-    setLocked(false);
+    clearCapture();
     closeCamera(video.current);
-  }, []);
+  }, [clearCapture]);
 
-  const toggleLock = useCallback(async () => {
+  const snapPhoto = useCallback(async () => {
     const eng = engine.current;
     if (!eng) return;
-    const next = !eng.isLocked();
-    const result = await eng.setLocked(next);
-    setLocked(result);
-  }, []);
+    setFlashing(true);
+    window.setTimeout(() => setFlashing(false), 180);
+    const blob = await eng.capturePhoto();
+    if (!blob) return;
+    clearCapture();
+    const url = URL.createObjectURL(blob);
+    capturedUrl.current = url;
+    setCaptured({ url, blob });
+  }, [clearCapture]);
 
-  const onTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
-    const eng = engine.current;
-    if (!eng || !eng.isLocked() || e.touches.length !== 2) return;
-    const dx = e.touches[0].clientX - e.touches[1].clientX;
-    const dy = e.touches[0].clientY - e.touches[1].clientY;
-    pinchStart.current = { dist: Math.hypot(dx, dy), zoom: eng.getInspectZoom() };
-  }, []);
+  const savePhoto = useCallback(() => {
+    if (!captured) return;
+    const link = document.createElement("a");
+    link.href = captured.url;
+    link.download = `milkaboo-christmas-${Date.now()}.jpg`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setSavedNotice(true);
+    window.setTimeout(() => setSavedNotice(false), 2200);
+  }, [captured]);
 
-  const onTouchMove = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
-    const eng = engine.current;
-    const start = pinchStart.current;
-    if (!eng || !eng.isLocked() || !start || e.touches.length !== 2) return;
-    const dx = e.touches[0].clientX - e.touches[1].clientX;
-    const dy = e.touches[0].clientY - e.touches[1].clientY;
-    const dist = Math.hypot(dx, dy);
-    if (start.dist > 10) {
-      eng.setInspectZoom(start.zoom * (dist / start.dist));
+  const sharePhoto = useCallback(async () => {
+    if (!captured) return;
+    const file = new File([captured.blob], "milkaboo-christmas.jpg", { type: "image/jpeg" });
+    if (typeof navigator !== "undefined" && navigator.canShare?.({ files: [file] })) {
+      try {
+        await navigator.share({
+          files: [file],
+          title: "Merry Christmas from Milka Boo",
+        });
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+      }
     }
-  }, []);
-
-  const onTouchEnd = useCallback(() => {
-    pinchStart.current = null;
-  }, []);
+    savePhoto();
+  }, [captured, savePhoto]);
 
   const start = useCallback(async () => {
     const videoEl = video.current;
@@ -224,23 +245,24 @@ export default function ChristmasExperience() {
   }
 
   const live = phase.name === "live";
-  const showLockButton = live && (tracking === "tracking" || locked);
+  const canShareFile =
+    typeof navigator !== "undefined" &&
+    typeof navigator.share === "function" &&
+    typeof navigator.canShare === "function";
+
   return (
     <div
       className="xmas"
       data-phase={phase.name}
       data-tracking={live ? tracking : undefined}
-      data-locked={locked ? "true" : undefined}
-      onTouchStart={onTouchStart}
-      onTouchMove={onTouchMove}
-      onTouchEnd={onTouchEnd}
-      onTouchCancel={onTouchEnd}
     >
       <video ref={video} className="xmas__video" playsInline muted autoPlay aria-hidden="true" />
       <canvas ref={canvas} className="xmas__canvas" aria-hidden="true" />
       <canvas ref={debugCanvas} className="xmas__canvas" hidden={!debug} aria-hidden="true" />
 
-      {live && (
+      {flashing && <div className="xmas__flash" aria-hidden="true" />}
+
+      {live && !captured && (
         <div className="xmas__hud">
           <div className="xmas__reticle" aria-hidden="true">
             <span className="xmas__anchor xmas__anchor--tl" />
@@ -248,11 +270,9 @@ export default function ChristmasExperience() {
             <span className="xmas__anchor xmas__anchor--br" />
             <span className="xmas__anchor xmas__anchor--bl" />
           </div>
-          {tracking === "searching" && !locked ? (
-            <p className="xmas__hint" role="status">Point at the QR side of {AR.markerName}</p>
-          ) : locked ? (
-            <p key="locked-hint" className="xmas__hint xmas__hint--greeting" role="status">
-              Scene locked · Move closer &amp; look around
+          {tracking === "searching" ? (
+            <p className="xmas__hint xmas__hint--above-shutter" role="status">
+              Point at the QR side of {AR.markerName}
             </p>
           ) : (
             finds === 1 && (
@@ -261,30 +281,49 @@ export default function ChristmasExperience() {
               </p>
             )
           )}
-          {showLockButton && (
-            <button
-              type="button"
-              className="xmas__lock"
-              aria-pressed={locked}
-              aria-label={locked ? "Unlock scene" : "Lock scene to inspect up close"}
-              onClick={toggleLock}
-            >
-              <svg className="xmas__lock-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                {locked ? (
-                  <>
-                    <rect x="5" y="11" width="14" height="10" rx="2.5" />
-                    <path d="M8 11V7a4 4 0 0 1 8 0v4" />
-                  </>
-                ) : (
-                  <>
-                    <rect x="5" y="11" width="14" height="10" rx="2.5" />
-                    <path d="M8 11V7a4 4 0 0 1 7.6-1.6" />
-                  </>
-                )}
-              </svg>
-              <span>{locked ? "Locked" : "Lock"}</span>
-            </button>
+          <button
+            type="button"
+            className="xmas__shutter"
+            aria-label="Capture photo"
+            onClick={snapPhoto}
+          >
+            <span className="xmas__shutter-inner" />
+          </button>
+        </div>
+      )}
+
+      {live && captured && (
+        <div className="xmas__capture-overlay" role="dialog" aria-modal="true" aria-label="Captured photo preview">
+          <div className="xmas__capture-frame">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={captured.url} alt="Your Milka Boo Christmas AR photo" className="xmas__capture-img" />
+          </div>
+          {savedNotice && (
+            <p className="xmas__capture-toast" role="status">Photo saved!</p>
           )}
+          <div className="xmas__capture-actions">
+            <button type="button" className="xmas__capture-btn xmas__capture-btn--ghost" onClick={clearCapture}>
+              Retake
+            </button>
+            <button type="button" className="xmas__capture-btn xmas__capture-btn--primary" onClick={savePhoto}>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M12 3v12" />
+                <path d="m7 10 5 5 5-5" />
+                <path d="M5 20h14" />
+              </svg>
+              <span>Save</span>
+            </button>
+            {canShareFile && (
+              <button type="button" className="xmas__capture-btn xmas__capture-btn--accent" onClick={sharePhoto}>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7" />
+                  <polyline points="16 6 12 2 8 6" />
+                  <line x1="12" y1="2" x2="12" y2="15" />
+                </svg>
+                <span>Share</span>
+              </button>
+            )}
+          </div>
         </div>
       )}
 

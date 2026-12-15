@@ -7,7 +7,6 @@ import {
   type CardLightSample,
   type TrackedFiducials,
 } from "./cardTracker";
-import { LockedInspectController } from "./lockedInspect";
 import { createChristmasScene, type ChristmasScene } from "./scene";
 
 export type TrackingState = "searching" | "tracking";
@@ -50,7 +49,6 @@ export class ArEngine {
   private readonly fgSnow: ForegroundSnow;
 
   private readonly detector = new CardDetector();
-  private readonly inspect = new LockedInspectController();
   private readonly searchCanvas = document.createElement("canvas");
   private readonly searchCtx: CanvasRenderingContext2D;
 
@@ -74,7 +72,6 @@ export class ArEngine {
   private lastMode: "tracked" | "detected" | "imagined" | "none" = "none";
   private lastReproj = 0;
   private placed = false;
-  private locked = false;
   private visualLockFresh = false;
   private presence = 0;
   private snowOpacity = 0;
@@ -161,40 +158,48 @@ export class ArEngine {
   }
 
   /**
-   * Locks or unlocks the 3D scene in place so the visitor can move closer to the postcard
-   * (enlarging the models) and point the camera freely around to inspect the diorama.
-   * Call inside a user click/tap handler so iOS grants gyroscope permission.
+   * Captures a high-resolution JPEG snapshot of the live AR view (camera feed + 3D Christmas
+   * diorama + foreground snowfall + Milka Boo brand mark in the top-left corner).
    */
-  async setLocked(lock: boolean): Promise<boolean> {
-    if (lock) {
-      if (!this.placed) return false;
-      this.locked = true;
-      await this.inspect.start(this.anchor.position, this.anchor.quaternion);
-      return true;
+  async capturePhoto(): Promise<Blob | null> {
+    if (this.disposed) return null;
+    const { canvas, video } = this.options;
+    const ready = video.readyState >= 2 && video.videoWidth > 0;
+    if (!ready || canvas.width === 0 || canvas.height === 0) return null;
+
+    /* Render fresh pixels synchronously into the WebGL drawing buffer right before reading it */
+    this.renderFrame(0);
+
+    const out = document.createElement("canvas");
+    out.width = canvas.width;
+    out.height = canvas.height;
+    const ctx = out.getContext("2d");
+    if (!ctx) return null;
+
+    ctx.drawImage(canvas, 0, 0);
+
+    /* Stamp the Milka Boo logo in the top-left corner to match the on-screen header */
+    try {
+      const logoImg = await loadCaptureLogo();
+      if (logoImg && logoImg.naturalWidth > 0) {
+        const minDim = Math.min(out.width, out.height);
+        const logoH = Math.round(minDim * 0.16);
+        const logoW = Math.round((logoH * logoImg.naturalWidth) / logoImg.naturalHeight);
+        const padX = Math.round(minDim * 0.055);
+        const padY = Math.round(minDim * 0.045);
+        ctx.drawImage(logoImg, padX, padY, logoW, logoH);
+      }
+    } catch {
+      /* logo is optional; still save the clean AR photo */
     }
-    this.locked = false;
-    this.inspect.stop();
-    this.hasFilterPrev = false;
-    return false;
-  }
 
-  isLocked(): boolean {
-    return this.locked;
-  }
-
-  /** Optional pinch-to-zoom multiplier while locked (1.0 = natural physical scale). */
-  setInspectZoom(zoom: number) {
-    if (!this.locked) return;
-    this.inspect.setUserZoom(zoom);
-  }
-
-  getInspectZoom(): number {
-    return this.inspect.getUserZoom();
+    return new Promise((resolve) => {
+      out.toBlob((blob) => resolve(blob), "image/jpeg", 0.93);
+    });
   }
 
   dispose() {
     this.disposed = true;
-    this.inspect.stop();
     cancelAnimationFrame(this.raf);
     const video = this.options.video as HTMLVideoElement & { cancelVideoFrameCallback?: (id: number) => void };
     if (this.videoFrameHandle && typeof video.cancelVideoFrameCallback === "function") {
@@ -243,17 +248,9 @@ export class ArEngine {
     }
 
     const sinceSeen = now - this.lastSeen;
-    const visuallySeen = sinceSeen < AR.holdAfterLoss * 1000;
-    const seen = (this.locked && this.placed) || visuallySeen;
+    const seen = sinceSeen < AR.holdAfterLoss * 1000;
 
-    if (this.locked && this.placed && !this.visualLockFresh) {
-      /* While locked and pointed away from the QR/brackets, drive pose smoothly at 60fps from gyro + optical flow */
-      if (this.inspect.computeLockedPose(false, this.targetPosition, this.targetRotation)) {
-        const smooth = 1 - Math.exp(-dt * 20);
-        this.anchor.position.lerp(this.targetPosition, smooth);
-        this.anchor.quaternion.slerp(this.targetRotation, smooth);
-      }
-    } else if (seen && this.placed) {
+    if (seen && this.placed) {
       /* Snapchat-style dual-regime filter: soft dead-zone when steady, near-zero lag when moving */
       const speedPos = this.posVel.length();
       const posErr = this.anchor.position.distanceTo(this.targetPosition);
@@ -412,11 +409,8 @@ export class ArEngine {
       this.focal() * k,
       recent,
       AR.card.aspect,
-      this.locked,
+      false,
     );
-    if (this.locked) {
-      this.inspect.updateFlowFrame(frameRgba, w, h, this.focal() * k, !found);
-    }
     if (!found) {
       this.lastMode = "none";
       this.visualLockFresh = false;
@@ -472,13 +466,8 @@ export class ArEngine {
       }
     }
 
-    if (this.locked) {
-      this.inspect.syncFromVisual(this.visualPosition, this.visualRotation);
-      this.inspect.computeLockedPose(true, this.targetPosition, this.targetRotation);
-    } else {
-      this.targetPosition.copy(this.visualPosition);
-      this.targetRotation.copy(this.visualRotation);
-    }
+    this.targetPosition.copy(this.visualPosition);
+    this.targetRotation.copy(this.visualRotation);
 
     /* update One-Euro derivative estimators */
     if (this.hasFilterPrev) {
@@ -595,15 +584,9 @@ export class ArEngine {
       }
     }
     const ver = fiducials?.verification;
-    const lockLabel = this.locked
-      ? this.visualLockFresh
-        ? `LOCKED (visual · ${this.inspect.getZoom().toFixed(2)}x)`
-        : `LOCKED (${this.inspect.hasGyroSignal() ? "gyro+flow" : "flow"} · ${this.inspect.getZoom().toFixed(2)}x)`
-      : seen
-        ? `TRACKING (${this.lastMode})`
-        : "searching";
+    const statusLabel = seen ? `TRACKING (${this.lastMode})` : "searching";
     const lines = [
-      lockLabel,
+      statusLabel,
       `camera ${video.videoWidth}×${video.videoHeight}`,
       `${Math.round(this.fps)} fps, tracker ${this.trackMs.toFixed(1)} ms`,
       seen && this.visualLockFresh ? `err ${this.lastReproj.toFixed(2)}px${ver ? ` · L:${ver.bracketCount}/4 KLT:${ver.kltInliers}` : ""}` : "",
@@ -926,3 +909,16 @@ const axisY = new THREE.Vector3();
 const axisZ = new THREE.Vector3();
 const deltaPos = new THREE.Vector3();
 const cornerScratch = new THREE.Vector3();
+
+let captureLogoPromise: Promise<HTMLImageElement | null> | null = null;
+function loadCaptureLogo(): Promise<HTMLImageElement | null> {
+  if (!captureLogoPromise) {
+    captureLogoPromise = new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = "/images/logo.png";
+    });
+  }
+  return captureLogoPromise;
+}
