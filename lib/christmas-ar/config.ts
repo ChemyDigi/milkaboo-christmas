@@ -19,8 +19,12 @@ export const AR = {
    */
   cameraFov: 66,
 
-  /** Long side of the downscaled frame the card is searched in, in pixels (keeps QR finders & L-brackets crisp). */
-  searchSize: 640,
+  /**
+   * Long side of the downscaled frame the card is searched in, in pixels. Seen from a low angle the
+   * two far corner brackets shrink to a few pixels; at 800 they are still readable (640 is cheaper
+   * if a slow phone needs it, at the cost of losing the card sooner at low angles).
+   */
+  searchSize: 800,
 
   /**
    * The 3D models, slimmed down for phones. Each file holds named pieces; lib/christmas-ar/scene.ts
