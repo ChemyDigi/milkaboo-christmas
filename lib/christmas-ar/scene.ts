@@ -268,9 +268,9 @@ export async function createChristmasScene(): Promise<ChristmasScene> {
                 `#include <beginnormal_vertex>
                 float cowYMaskN = smoothstep(0.380, 0.415, position.y) * (1.0 - smoothstep(0.525, 0.545, position.y));
                 float cowWRN = smoothstep(0.145, 0.225, position.x) * cowYMaskN;
-                float cowWLN = smoothstep(-0.145, -0.225, position.x) * cowYMaskN;
+                float cowWLN = smoothstep(0.145, 0.225, -position.x) * cowYMaskN;
                 float cowAngN = (0.52 + 0.36 * sin(uCowWave * 6.2)) * cowWRN
-                              + (0.38 + 0.06 * sin(uCowWave * 3.1)) * cowWLN;
+                              + (0.72 + 0.06 * sin(uCowWave * 3.1)) * cowWLN;
                 if (abs(cowAngN) > 0.001) {
                   float cn = cos(cowAngN), sn = sin(cowAngN);
                   objectNormal.xy = vec2(objectNormal.x * cn - objectNormal.y * sn, objectNormal.x * sn + objectNormal.y * cn);
@@ -281,7 +281,7 @@ export async function createChristmasScene(): Promise<ChristmasScene> {
                 `#include <begin_vertex>
                 float cowYMask = smoothstep(0.380, 0.415, position.y) * (1.0 - smoothstep(0.525, 0.545, position.y));
                 float cowWR = smoothstep(0.145, 0.225, position.x) * cowYMask;
-                float cowWL = smoothstep(-0.145, -0.225, position.x) * cowYMask;
+                float cowWL = smoothstep(0.145, 0.225, -position.x) * cowYMask;
                 if (cowWR > 0.001) {
                   float angR = (0.52 + 0.36 * sin(uCowWave * 6.2)) * cowWR;
                   float cr = cos(angR), sr = sin(angR);
@@ -292,7 +292,7 @@ export async function createChristmasScene(): Promise<ChristmasScene> {
                   vec2 dz = vec2(transformed.x - 0.165, transformed.z - 0.005);
                   transformed.xz = vec2(0.165, 0.005) + vec2(dz.x * ct - dz.y * st, dz.x * st + dz.y * ct);
                 } else if (cowWL > 0.001) {
-                  float angL = (0.38 + 0.06 * sin(uCowWave * 3.1)) * cowWL;
+                  float angL = (0.72 + 0.06 * sin(uCowWave * 3.1)) * cowWL;
                   float cl = cos(angL), sl = sin(angL);
                   vec2 d = transformed.xy - vec2(-0.165, 0.470);
                   transformed.xy = vec2(-0.165, 0.470) + vec2(d.x * cl - d.y * sl, d.x * sl + d.y * cl);
