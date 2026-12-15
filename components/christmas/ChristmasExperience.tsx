@@ -4,7 +4,6 @@ import Image from "next/image";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { AR } from "@/lib/christmas-ar/config";
 import { closeCamera, openCamera } from "@/lib/christmas-ar/camera";
-import { requestMotionAccess } from "@/lib/christmas-ar/motionPermission";
 import type { ArEngine, TrackingState } from "@/lib/christmas-ar/engine";
 
 type Phase =
@@ -136,9 +135,6 @@ export default function ChristmasExperience() {
     stop();
     const mine = run.current;
     const params = new URLSearchParams(window.location.search);
-    /* Asked first, before anything is awaited: iPhones only show the motion prompt straight from a tap.
-       The motion sensors hold the scene still in the room; add ?classic to the address to go without. */
-    const motionAsked = params.has("classic") ? Promise.resolve(false) : requestMotionAccess();
     /* add ?debug to the address to outline what the tracker sees */
     const wantDebug = params.has("debug");
     setDebug(wantDebug);
@@ -147,8 +143,6 @@ export default function ChristmasExperience() {
     setPhase({ name: "starting" });
     try {
       /* the 3D code is fetched while the visitor answers the camera prompt */
-      const motion = await motionAsked;
-      if (mine !== run.current) return;
       const [stream, { ArEngine }] = await Promise.all([openCamera(videoEl), import("@/lib/christmas-ar/engine")]);
       if (mine !== run.current) return;
       const made = await ArEngine.create({
@@ -159,7 +153,6 @@ export default function ChristmasExperience() {
           if (state === "tracking") setFinds((n) => n + 1);
         },
         debug: wantDebug ? debugCanvas.current : null,
-        motion,
       });
       if (mine !== run.current) {
         made.dispose();

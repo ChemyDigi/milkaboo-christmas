@@ -7,10 +7,8 @@ import {
   type CardLightSample,
   type TrackedFiducials,
 } from "./cardTracker";
-import { GyroSource } from "./gyro";
 import { LockedInspectController } from "./lockedInspect";
 import { createChristmasScene, type ChristmasScene } from "./scene";
-import { WorldLock } from "./worldLock";
 
 export type TrackingState = "searching" | "tracking";
 
@@ -22,16 +20,12 @@ export type ArEngineOptions = {
   onTracking: (state: TrackingState) => void;
   /** optional canvas, same box as the video, to outline what the tracker sees */
   debug?: HTMLCanvasElement | null;
-  /** the phone's motion sensors may be used (see motionPermission.ts): turns on the world lock */
-  motion?: boolean;
 };
 
 /**
  * Runs the AR experience:
- * - Tracks the printed card via temporal sub-pixel edge tracking + 6-DoF PnP refinement
- * - World lock: fuses each sighting with the gyroscope so the scene stays put in the room, follows
- *   turns of the phone without filter lag, and keeps its place when the card leaves the picture
- * - Without motion sensors (or with ?classic): stabilizes pose with an adaptive One-Euro filter
+ * - Tracks the printed card via temporal sub-pixel fiducial + KLT tracking and 6-DoF PnP refinement
+ * - Stabilizes pose with an adaptive dual-regime One-Euro filter
  * - Composites the lit, shadow-casting 3D Christmas scene & foreground snowfall cleanly over the live camera feed
  */
 export class ArEngine {
@@ -70,20 +64,6 @@ export class ArEngine {
   private readonly posVel = new THREE.Vector3();
   private rotSpeed = 0;
   private hasFilterPrev = false;
-
-  /* world lock: gyroscope + tracker fused so the scene stays put in the room (null = classic filter only) */
-  private readonly gyro: GyroSource | null;
-  private readonly world: WorldLock | null;
-  private readonly worldPosition = new THREE.Vector3();
-  private readonly worldRotation = new THREE.Quaternion();
-  /** the pose on screen came from the world lock on the latest camera picture */
-  private worldActive = false;
-  /** timestamp of the camera picture being tracked, on the performance.now() clock */
-  private frameTime = 0;
-  private lastWorldFrameTime = 0;
-  private pendingFrameTime = 0;
-  private hasCaptureTime = false;
-  private latencyHinted = false;
 
   /** card height / width, anchored to the printed card's exact aspect ratio */
   private aspect: number = AR.card.aspect;
@@ -152,15 +132,6 @@ export class ArEngine {
     this.anchor.visible = false;
     this.stage.add(this.anchor);
 
-    if (options.motion && AR.world.enabled) {
-      this.gyro = new GyroSource();
-      this.gyro.start();
-      this.world = new WorldLock(this.gyro.history, AR.world);
-    } else {
-      this.gyro = null;
-      this.world = null;
-    }
-
     this.cameraBackdrop = createCameraBackdrop(options.video);
     this.fgSnow = createForegroundSnow();
     this.dprCap = Math.min(window.devicePixelRatio || 1, 2);
@@ -169,18 +140,13 @@ export class ArEngine {
 
   private scheduleVideoFrameCallback() {
     const video = this.options.video as HTMLVideoElement & {
-      requestVideoFrameCallback?: (cb: (now: number, metadata?: { captureTime?: number }) => void) => number;
+      requestVideoFrameCallback?: (cb: () => void) => number;
       cancelVideoFrameCallback?: (id: number) => void;
     };
     if (typeof video.requestVideoFrameCallback !== "function") return;
-    const onFrame = (now: number, metadata?: { captureTime?: number }) => {
+    const onFrame = () => {
       if (this.disposed) return;
       this.hasFreshVideoFrame = true;
-      /* when the camera took this picture if the browser says (and says it on the page's own clock),
-         otherwise when it was handed over */
-      const capture = metadata?.captureTime;
-      this.hasCaptureTime = typeof capture === "number" && Math.abs(now - capture) < 1000;
-      this.pendingFrameTime = this.hasCaptureTime ? (capture as number) : now;
       this.videoFrameHandle = video.requestVideoFrameCallback!(onFrame);
     };
     this.videoFrameHandle = video.requestVideoFrameCallback(onFrame);
@@ -209,8 +175,6 @@ export class ArEngine {
     this.locked = false;
     this.inspect.stop();
     this.hasFilterPrev = false;
-    this.world?.reset();
-    this.worldActive = false;
     return false;
   }
 
@@ -231,7 +195,6 @@ export class ArEngine {
   dispose() {
     this.disposed = true;
     this.inspect.stop();
-    this.gyro?.stop();
     cancelAnimationFrame(this.raf);
     const video = this.options.video as HTMLVideoElement & { cancelVideoFrameCallback?: (id: number) => void };
     if (this.videoFrameHandle && typeof video.cancelVideoFrameCallback === "function") {
@@ -270,32 +233,18 @@ export class ArEngine {
     /* run tracker & sync WebGL camera frame in exact lockstep whenever a fresh camera frame arrives */
     const newFrame = ready && (this.hasFreshVideoFrame || video.currentTime !== this.lastVideoTime);
     if (newFrame) {
-      /* the picture's own timestamp; browsers without per-picture callbacks only offer "now" */
-      if (this.hasFreshVideoFrame && this.pendingFrameTime > 0) this.frameTime = this.pendingFrameTime;
-      else if (!this.videoFrameHandle) this.frameTime = now;
       this.hasFreshVideoFrame = false;
       this.lastVideoTime = video.currentTime;
-      if (this.world && !this.latencyHinted) {
-        /* starting guess for the camera delay; worldLock measures the real one as the phone is turned */
-        this.world.setLatency(this.hasCaptureTime ? 15 : 75);
-        this.latencyHinted = true;
-      }
       /* upload the exact video frame we are tracking -> 0ms video-to-3D lag! */
       this.cameraBackdrop.uploadFrame();
       const t0 = performance.now();
       this.track(now, dt);
       this.trackMs += (performance.now() - t0 - this.trackMs) * 0.1;
-    } else if (ready && !this.visualLockFresh && this.placed && !this.locked) {
-      /* While looking away between 30fps video frames, keep updating gyro world lock at 60/120fps */
-      this.holdInWorld(now);
     }
 
     const sinceSeen = now - this.lastSeen;
     const visuallySeen = sinceSeen < AR.holdAfterLoss * 1000;
-    /* world lock: the scene keeps its place in the room for a while after the card leaves the picture */
-    const worldHeld =
-      !this.locked && this.placed && this.worldActive && sinceSeen < AR.world.holdSeconds * 1000;
-    const seen = (this.locked && this.placed) || visuallySeen || worldHeld;
+    const seen = (this.locked && this.placed) || visuallySeen;
 
     if (this.locked && this.placed && !this.visualLockFresh) {
       /* While locked and pointed away from the QR/brackets, drive pose smoothly at 60fps from gyro + optical flow */
@@ -304,8 +253,6 @@ export class ArEngine {
         this.anchor.position.lerp(this.targetPosition, smooth);
         this.anchor.quaternion.slerp(this.targetRotation, smooth);
       }
-    } else if (this.worldActive && !this.locked) {
-      /* world lock already placed the scene for exactly the camera picture on screen: nothing to smooth */
     } else if (seen && this.placed) {
       /* Snapchat-style dual-regime filter: soft dead-zone when steady, near-zero lag when moving */
       const speedPos = this.posVel.length();
@@ -343,8 +290,6 @@ export class ArEngine {
     if (this.presence === 0 && sinceSeen > 1200) {
       this.placed = false;
       this.hasFilterPrev = false;
-      this.world?.reset();
-      this.worldActive = false;
     }
     this.anchor.visible = this.presence > 0;
 
@@ -475,7 +420,6 @@ export class ArEngine {
     if (!found) {
       this.lastMode = "none";
       this.visualLockFresh = false;
-      this.holdInWorld();
       return;
     }
 
@@ -559,45 +503,6 @@ export class ArEngine {
       this.anchor.quaternion.copy(this.targetRotation);
       this.aspect = AR.card.aspect;
       this.placed = true;
-    }
-
-    /* world lock: fuse this sighting with the gyroscope and draw the result on this very picture */
-    this.worldActive = false;
-    if (!this.locked && this.world && !this.world.degraded) {
-      const frameDt = THREE.MathUtils.clamp((this.frameTime - this.lastWorldFrameTime) / 1000, 0.005, 0.1);
-      this.lastWorldFrameTime = this.frameTime;
-      const facing = Math.abs(pose.normal[2]);
-      if (
-        this.world.update(
-          this.frameTime,
-          frameDt,
-          this.visualPosition,
-          this.visualRotation,
-          this.worldPosition,
-          this.worldRotation,
-          facing,
-        )
-      ) {
-        this.anchor.position.copy(this.worldPosition);
-        this.anchor.quaternion.copy(this.worldRotation);
-        /* keep fallback targets synced so any handoff out of world lock has zero snap */
-        this.targetPosition.copy(this.worldPosition);
-        this.targetRotation.copy(this.worldRotation);
-        this.worldActive = true;
-      }
-    }
-  }
-
-  /** The card is not in this picture: keep the scene where it was in the room, by gyroscope alone. */
-  private holdInWorld(sampleTime = this.frameTime) {
-    this.worldActive = false;
-    if (this.locked || !this.placed || !this.world || this.world.degraded) return;
-    if (this.world.predict(sampleTime, this.worldPosition, this.worldRotation)) {
-      this.anchor.position.copy(this.worldPosition);
-      this.anchor.quaternion.copy(this.worldRotation);
-      this.targetPosition.copy(this.worldPosition);
-      this.targetRotation.copy(this.worldRotation);
-      this.worldActive = true;
     }
   }
 
@@ -703,11 +608,6 @@ export class ArEngine {
       `${Math.round(this.fps)} fps, tracker ${this.trackMs.toFixed(1)} ms`,
       seen && this.visualLockFresh ? `err ${this.lastReproj.toFixed(2)}px${ver ? ` · L:${ver.bracketCount}/4 KLT:${ver.kltInliers}` : ""}` : "",
       seen && this.visualLockFresh && ver ? `QR ${(ver.qrScore * 100).toFixed(0)}% · txt ${(ver.textScore * 100).toFixed(0)}% · border ${(ver.borderScore * 100).toFixed(0)}%` : "",
-      !this.world || !this.gyro
-        ? "world lock off (no motion sensor or ?classic)"
-        : this.world.degraded
-          ? "world lock off (gyro disagrees with camera)"
-          : `world lock ${this.worldActive ? (this.visualLockFresh ? "on" : "holding") : "waiting"} · gyro ${Math.round(this.gyro.rateHz)}Hz · delay ${Math.round(this.world.latencyMs)}ms${this.hasCaptureTime ? " (capture)" : ""}`,
     ];
     ctx.font = "12px ui-monospace, monospace";
     ctx.textAlign = "right";
