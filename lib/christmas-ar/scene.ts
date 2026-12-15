@@ -72,7 +72,7 @@ const ITEMS: Item[] = [
   { piece: "tree", x: -0.125, z: -0.19, height: 0.155, turn: 0.9, revealOrder: 0.20 },
 
   /* left hero zone: Milka Boo cow mascot, snowman, waving elf & boba cups */
-  { piece: "cow", x: -0.225, z: -0.035, height: 0.185, turn: 0.32, lively: true, spillColor: "#ebd0e0", spillSize: 0.24, revealOrder: 0.30 },
+  { piece: "cow", x: -0.225, z: -0.030, height: 0.228, turn: 0.32, lively: true, spillColor: "#ebd0e0", spillSize: 0.28, revealOrder: 0.30 },
   { piece: "snowman", x: -0.125, z: 0.095, height: 0.148, turn: 0.26, lively: true, spillColor: "#cde2ee", spillSize: 0.17, revealOrder: 0.48 },
   { piece: "elf", x: -0.315, z: 0.035, height: 0.122, turn: 0.56, spillColor: "#badec9", spillSize: 0.15, revealOrder: 0.46 },
   { piece: "cup3", x: -0.215, z: 0.125, height: 0.084, turn: 0.22, lively: true, spillColor: "#ecd2b4", spillSize: 0.13, revealOrder: 0.56 },
@@ -232,6 +232,7 @@ export async function createChristmasScene(): Promise<ChristmasScene> {
 
   /* keep natural GLB albedo colours with balanced PBR roughness & gentle env reflections */
   const upgradedMats = new Set<THREE.Material>();
+  const cowWaveUniform = { value: 0 };
   const pieces = new Map<string, { mesh: THREE.Mesh; height: number }>();
 
   for (let fileIdx = 0; fileIdx < files.length; fileIdx++) {
@@ -249,10 +250,55 @@ export async function createChristmasScene(): Promise<ChristmasScene> {
           mat.map.needsUpdate = true;
         }
         if (isCow) {
-          /* preserve the cow's cute soft vinyl/plush shading and normal/roughness maps */
+          /* preserve the cow's cute soft vinyl/plush shading and add GPU hand-waving animation */
           mat.roughness = 0.68;
           mat.metalness = 0.02;
           mat.envMapIntensity = 0.6;
+          mat.customProgramCacheKey = () => "milkaboo-cow-wave";
+          mat.onBeforeCompile = (shader) => {
+            shader.uniforms.uCowWave = cowWaveUniform;
+            shader.vertexShader = shader.vertexShader
+              .replace(
+                "#include <common>",
+                `#include <common>
+                uniform float uCowWave;`,
+              )
+              .replace(
+                "#include <beginnormal_vertex>",
+                `#include <beginnormal_vertex>
+                float cowYMaskN = smoothstep(0.380, 0.415, position.y) * (1.0 - smoothstep(0.525, 0.545, position.y));
+                float cowWRN = smoothstep(0.145, 0.225, position.x) * cowYMaskN;
+                float cowWLN = smoothstep(-0.145, -0.225, position.x) * cowYMaskN;
+                float cowAngN = (0.52 + 0.36 * sin(uCowWave * 6.2)) * cowWRN
+                              + (0.38 + 0.06 * sin(uCowWave * 3.1)) * cowWLN;
+                if (abs(cowAngN) > 0.001) {
+                  float cn = cos(cowAngN), sn = sin(cowAngN);
+                  objectNormal.xy = vec2(objectNormal.x * cn - objectNormal.y * sn, objectNormal.x * sn + objectNormal.y * cn);
+                }`,
+              )
+              .replace(
+                "#include <begin_vertex>",
+                `#include <begin_vertex>
+                float cowYMask = smoothstep(0.380, 0.415, position.y) * (1.0 - smoothstep(0.525, 0.545, position.y));
+                float cowWR = smoothstep(0.145, 0.225, position.x) * cowYMask;
+                float cowWL = smoothstep(-0.145, -0.225, position.x) * cowYMask;
+                if (cowWR > 0.001) {
+                  float angR = (0.52 + 0.36 * sin(uCowWave * 6.2)) * cowWR;
+                  float cr = cos(angR), sr = sin(angR);
+                  vec2 d = transformed.xy - vec2(0.165, 0.470);
+                  transformed.xy = vec2(0.165, 0.470) + vec2(d.x * cr - d.y * sr, d.x * sr + d.y * cr);
+                  float twist = 0.08 * cos(uCowWave * 6.2) * smoothstep(0.23, 0.37, position.x) * cowYMask;
+                  float ct = cos(twist), st = sin(twist);
+                  vec2 dz = vec2(transformed.x - 0.165, transformed.z - 0.005);
+                  transformed.xz = vec2(0.165, 0.005) + vec2(dz.x * ct - dz.y * st, dz.x * st + dz.y * ct);
+                } else if (cowWL > 0.001) {
+                  float angL = (0.38 + 0.06 * sin(uCowWave * 3.1)) * cowWL;
+                  float cl = cos(angL), sl = sin(angL);
+                  vec2 d = transformed.xy - vec2(-0.165, 0.470);
+                  transformed.xy = vec2(-0.165, 0.470) + vec2(d.x * cl - d.y * sl, d.x * sl + d.y * cl);
+                }`,
+              );
+          };
         } else {
           /* natural satin holiday paint & gentle boba cup sheen */
           mat.roughness = isBoba ? 0.36 : 0.58;
@@ -667,6 +713,7 @@ export async function createChristmasScene(): Promise<ChristmasScene> {
     const t = presence * REVEAL;
     shadowCatcher.scale.set(1, fit, 1);
     for (const mixer of mixers) mixer.update(dt);
+    cowWaveUniform.value = time;
 
     /* Real-time room environment adaptation (calibrated white balance, sky/ground bounce, light direction & shadow contrast) */
     let dimGlowBoost = 1.0;
