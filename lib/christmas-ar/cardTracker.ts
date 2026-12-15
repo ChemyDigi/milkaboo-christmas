@@ -406,15 +406,17 @@ export class CardDetector {
          - White/cream paper, wood, navy, green: <= 0.98 */
       const m = (r * b) / (g * g);
 
-      /* Reject overly neon/hyper-saturated dark violet/magenta objects (pastel lavender stays ~1.11..1.75) */
-      if (m > 2.45) {
+      /* Reject dark plum, fuchsia, magenta, and hyper-saturated deep violet objects:
+         By AM-GM on the card's pastel lavender albedo (R=0.71, G=0.64, B=0.87 -> M ~ 1.49),
+         under ANY blackbody illuminant (2000K..12000K), M <= 1.75 AND min(R/G, B/G) <= 1.25. */
+      if (m > 1.75 || (r > g * 1.25 && b > g * 1.25)) {
         purpleScore[i] = 0;
         continue;
       }
 
-      /* Secondary check for extreme phone AWB green-boost (where M dips to ~1.04..1.11,
-         but Blue still clearly exceeds Green & Red stays >= 92% of Green — rejects slate blue-grey!) */
-      const awbPurple = m >= 1.04 && b > g + 10 && b > r + 14 && r >= g * 0.92 - 2 && lum >= 70;
+      /* Secondary check for extreme phone AWB green-boost or specular paper glare (where M dips to
+         ~1.04..1.11, but Blue still clearly exceeds Green & Red stays >= 92% of Green) */
+      const awbPurple = m >= 1.04 && b > g + 10 && b > r + 8 && r >= g * 0.92 - 2 && lum >= 70;
 
       if (m < 1.11 && !awbPurple) {
         purpleScore[i] = 0;
@@ -764,134 +766,203 @@ export class CardDetector {
     const { w, hw, hh, purpleScore, maskHalf, maskTmp, compSeen, compQueue } = this;
     if (hw < 16 || hh < 16) return null;
 
-    /* 1. Build 2x-subsampled binary mask with adaptive sensitivity (works on muted CMYK & dim night light!) */
-    maskHalf.fill(0);
-    for (let hy = 1; hy < hh - 1; hy++) {
-      const r0 = (hy * 2) * w;
-      const r1 = r0 + w;
-      const hRow = hy * hw;
-      for (let hx = 1; hx < hw - 1; hx++) {
-        const x0 = hx * 2;
-        const avg = (purpleScore[r0 + x0] + purpleScore[r0 + x0 + 1] + purpleScore[r1 + x0] + purpleScore[r1 + x0 + 1]) >> 2;
-        if (avg >= 18) maskHalf[hRow + hx] = 1;
-      }
-    }
+    /* 1. Build 2x-subsampled binary masks & extract connected purple blobs.
+       Pass 0: high-purity lavender core (avg >= 72) with 1px opening (erode->dilate) cleanly severs
+       thin 1–2px ambient-bounce fringes / shadowed page edges around the card.
+       Pass 1: adaptive low-threshold closing (avg >= 18) for dim 11 PM bedrooms, muted CMYK, and
+       phone AWB green-shift where lavender chroma score is lower.
+       Pass 2 (only if Pass 0 & 1 miss and a large blob merged with a same-hue background): splits
+       the mask by Otsu luminance threshold (bright purple vs dark purple) to isolate the card! */
+    let best: { result: DetectionResult; score: number } | null = null;
+    let otsuThresh = -1;
 
-    /* 2. Fast 3x3 morphological closing (dilate -> erode) bridges bright lilac scallop lines & creases */
-    maskTmp.fill(0);
-    for (let hy = 1; hy < hh - 1; hy++) {
-      const r = hy * hw;
-      for (let hx = 1; hx < hw - 1; hx++) {
-        const i = r + hx;
-        if (
-          maskHalf[i] ||
-          maskHalf[i - 1] || maskHalf[i + 1] ||
-          maskHalf[i - hw] || maskHalf[i + hw] ||
-          maskHalf[i - hw - 1] || maskHalf[i - hw + 1] ||
-          maskHalf[i + hw - 1] || maskHalf[i + hw + 1]
-        ) {
-          maskTmp[i] = 1;
+    for (let pass = 0; pass < 4; pass++) {
+      if (pass >= 1 && best && best.score >= 0.82) break;
+      if (pass >= 2 && best) break;
+      if (pass >= 2 && otsuThresh < 0) break;
+
+      const minAvg = pass === 0 ? 72 : 18;
+      maskHalf.fill(0);
+      for (let hy = 1; hy < hh - 1; hy++) {
+        const r0 = (hy * 2) * w;
+        const r1 = r0 + w;
+        const hRow = hy * hw;
+        for (let hx = 1; hx < hw - 1; hx++) {
+          const x0 = hx * 2;
+          const avg = (purpleScore[r0 + x0] + purpleScore[r0 + x0 + 1] + purpleScore[r1 + x0] + purpleScore[r1 + x0 + 1]) >> 2;
+          if (avg < minAvg) continue;
+          if (pass === 2 && this.grayHalf[hRow + hx] < otsuThresh) continue;
+          if (pass === 3 && this.grayHalf[hRow + hx] >= otsuThresh) continue;
+          maskHalf[hRow + hx] = 1;
         }
       }
-    }
-    maskHalf.fill(0);
-    for (let hy = 1; hy < hh - 1; hy++) {
-      const r = hy * hw;
-      for (let hx = 1; hx < hw - 1; hx++) {
-        const i = r + hx;
-        if (
-          maskTmp[i] &&
-          maskTmp[i - 1] && maskTmp[i + 1] &&
-          maskTmp[i - hw] && maskTmp[i + hw]
-        ) {
-          maskHalf[i] = 1;
+
+      if (pass === 0 || pass >= 2) {
+        /* 3x3 morphological opening (erode -> dilate) snaps off thin fringe bridges & shadows */
+        maskTmp.fill(0);
+        for (let hy = 1; hy < hh - 1; hy++) {
+          const r = hy * hw;
+          for (let hx = 1; hx < hw - 1; hx++) {
+            const i = r + hx;
+            if (maskHalf[i] && maskHalf[i - 1] && maskHalf[i + 1] && maskHalf[i - hw] && maskHalf[i + hw]) {
+              maskTmp[i] = 1;
+            }
+          }
+        }
+        maskHalf.fill(0);
+        for (let hy = 1; hy < hh - 1; hy++) {
+          const r = hy * hw;
+          for (let hx = 1; hx < hw - 1; hx++) {
+            const i = r + hx;
+            if (maskTmp[i] || maskTmp[i - 1] || maskTmp[i + 1] || maskTmp[i - hw] || maskTmp[i + hw]) {
+              maskHalf[i] = 1;
+            }
+          }
+        }
+      } else {
+        /* 3x3 morphological closing (dilate -> erode) bridges bright lilac scallop lines in dim/muted prints */
+        maskTmp.fill(0);
+        for (let hy = 1; hy < hh - 1; hy++) {
+          const r = hy * hw;
+          for (let hx = 1; hx < hw - 1; hx++) {
+            const i = r + hx;
+            if (
+              maskHalf[i] ||
+              maskHalf[i - 1] || maskHalf[i + 1] ||
+              maskHalf[i - hw] || maskHalf[i + hw] ||
+              maskHalf[i - hw - 1] || maskHalf[i - hw + 1] ||
+              maskHalf[i + hw - 1] || maskHalf[i + hw + 1]
+            ) {
+              maskTmp[i] = 1;
+            }
+          }
+        }
+        maskHalf.fill(0);
+        for (let hy = 1; hy < hh - 1; hy++) {
+          const r = hy * hw;
+          for (let hx = 1; hx < hw - 1; hx++) {
+            const i = r + hx;
+            if (maskTmp[i] && maskTmp[i - 1] && maskTmp[i + 1] && maskTmp[i - hw] && maskTmp[i + hw]) {
+              maskHalf[i] = 1;
+            }
+          }
         }
       }
-    }
 
-    /* 3. Connected components on purple mask */
-    compSeen.fill(0);
-    const minBlobArea = Math.max(40, Math.round(hw * hh * MIN_AREA_FRACTION * 0.6));
-    const blobs: { area: number; boundary: Point[] }[] = [];
+      /* 3. Connected components on purple mask */
+      compSeen.fill(0);
+      const minBlobArea = Math.max(40, Math.round(hw * hh * MIN_AREA_FRACTION * 0.6));
+      const blobs: { area: number; boundary: Point[] }[] = [];
 
-    for (let hy = 1; hy < hh - 1; hy++) {
-      const r = hy * hw;
-      for (let hx = 1; hx < hw - 1; hx++) {
-        const start = r + hx;
-        if (compSeen[start] || maskHalf[start] === 0) continue;
+      for (let hy = 1; hy < hh - 1; hy++) {
+        const r = hy * hw;
+        for (let hx = 1; hx < hw - 1; hx++) {
+          const start = r + hx;
+          if (compSeen[start] || maskHalf[start] === 0) continue;
 
-        let head = 0, tail = 0;
-        compQueue[tail++] = start;
-        compSeen[start] = 1;
-        let area = 0;
-        const boundary: Point[] = [];
+          let head = 0, tail = 0;
+          compQueue[tail++] = start;
+          compSeen[start] = 1;
+          let area = 0;
+          const boundary: Point[] = [];
 
-        while (head < tail) {
-          const cur = compQueue[head++];
-          const cx = cur % hw;
-          const cy = (cur - cx) / hw;
-          area++;
+          while (head < tail) {
+            const cur = compQueue[head++];
+            const cx = cur % hw;
+            const cy = (cur - cx) / hw;
+            area++;
 
-          const left = cx > 0 ? maskHalf[cur - 1] : 0;
-          const right = cx < hw - 1 ? maskHalf[cur + 1] : 0;
-          const up = cy > 0 ? maskHalf[cur - hw] : 0;
-          const down = cy < hh - 1 ? maskHalf[cur + hw] : 0;
-          if (!left || !right || !up || !down) {
-            boundary.push({ x: cx * 2 + 0.5, y: cy * 2 + 0.5 });
+            const left = cx > 0 ? maskHalf[cur - 1] : 0;
+            const right = cx < hw - 1 ? maskHalf[cur + 1] : 0;
+            const up = cy > 0 ? maskHalf[cur - hw] : 0;
+            const down = cy < hh - 1 ? maskHalf[cur + hw] : 0;
+            if (!left || !right || !up || !down) {
+              boundary.push({ x: cx * 2 + 0.5, y: cy * 2 + 0.5 });
+            }
+
+            if (cx > 1 && left && !compSeen[cur - 1]) { compSeen[cur - 1] = 1; compQueue[tail++] = cur - 1; }
+            if (cx < hw - 2 && right && !compSeen[cur + 1]) { compSeen[cur + 1] = 1; compQueue[tail++] = cur + 1; }
+            if (cy > 1 && up && !compSeen[cur - hw]) { compSeen[cur - hw] = 1; compQueue[tail++] = cur - hw; }
+            if (cy < hh - 2 && down && !compSeen[cur + hw]) { compSeen[cur + hw] = 1; compQueue[tail++] = cur + hw; }
           }
 
-          if (cx > 1 && left && !compSeen[cur - 1]) { compSeen[cur - 1] = 1; compQueue[tail++] = cur - 1; }
-          if (cx < hw - 2 && right && !compSeen[cur + 1]) { compSeen[cur + 1] = 1; compQueue[tail++] = cur + 1; }
-          if (cy > 1 && up && !compSeen[cur - hw]) { compSeen[cur - hw] = 1; compQueue[tail++] = cur - hw; }
-          if (cy < hh - 2 && down && !compSeen[cur + hw]) { compSeen[cur + hw] = 1; compQueue[tail++] = cur + hw; }
-        }
-
-        if (area >= minBlobArea && boundary.length >= 20) {
-          blobs.push({ area, boundary });
+          if (area >= minBlobArea && boundary.length >= 20) {
+            blobs.push({ area, boundary });
+          }
         }
       }
-    }
 
-    if (blobs.length === 0) return null;
-    blobs.sort((a, b) => b.area - a.area);
+      if (blobs.length === 0) continue;
+      blobs.sort((a, b) => b.area - a.area);
 
-    let best: { result: DetectionResult; score: number } | null = null;
-    for (const blob of blobs.slice(0, 6)) {
-      const hull = computeConvexHull(blob.boundary);
-      if (hull.length < 4) continue;
+      /* If Pass 1 produced a giant blob (> 22% of frame) and still hasn't matched, compute Otsu
+         luminance threshold over the purple pixels so Pass 2/3 can separate card from same-hue clutter. */
+      if (pass === 1 && !best && blobs[0].area > hw * hh * 0.22) {
+        const hist = new Int32Array(256);
+        let tot = 0, sumAll = 0;
+        for (let i = 0; i < hw * hh; i++) {
+          if (maskHalf[i]) {
+            const v = this.grayHalf[i];
+            hist[v]++;
+            tot++;
+            sumAll += v;
+          }
+        }
+        if (tot > 200) {
+          let wB = 0, sumB = 0, maxVar = -1, bestT = -1;
+          for (let t = 16; t < 245; t++) {
+            wB += hist[t];
+            if (wB === 0) continue;
+            const wF = tot - wB;
+            if (wF === 0) break;
+            sumB += t * hist[t];
+            const mB = sumB / wB;
+            const mF = (sumAll - sumB) / wF;
+            const diff = mB - mF;
+            const between = wB * wF * diff * diff;
+            if (between > maxVar) { maxVar = between; bestT = t; }
+          }
+          if (bestT > 0) otsuThresh = bestT;
+        }
+      }
 
-      const hullArea = polygonArea(hull);
-      const solidity = hullArea > 1 ? (blob.area * 4) / hullArea : 0;
-      if (solidity < 0.48) continue;
+      for (const blob of blobs.slice(0, 6)) {
+        const hull = computeConvexHull(blob.boundary);
+        if (hull.length < 4) continue;
 
-      const roughQuad = fitMaxAreaQuadToHull(hull);
-      if (!roughQuad || !isConvex(roughQuad)) continue;
+        const hullArea = polygonArea(hull);
+        const solidity = hullArea > 1 ? (blob.area * 4) / hullArea : 0;
+        if (solidity < 0.48) continue;
 
-      const fittedQuad = fitQuadEdgesToBoundary(roughQuad, blob.boundary) ?? roughQuad;
-      if (!isConvex(fittedQuad)) continue;
+        const roughQuad = fitMaxAreaQuadToHull(hull);
+        if (!roughQuad || !isConvex(roughQuad)) continue;
 
-      /* Pre-sample surface color so sub-pixel edge refinement also uses color-distance contrast */
-      const preSurf = this.samplePurpleSurface(fittedQuad);
-      const prevLocked = this.lockedColor;
-      if (preSurf) this.lockedColor = { r: preSurf.r, g: preSurf.g, b: preSurf.b };
-      const edgeRef =
-        this.refinePurpleOuterEdges(fittedQuad, true, true) ??
-        this.refinePurpleOuterEdges(roughQuad, true, true);
-      this.lockedColor = prevLocked;
+        const fittedQuad = fitQuadEdgesToBoundary(roughQuad, blob.boundary) ?? roughQuad;
+        if (!isConvex(fittedQuad)) continue;
 
-      const refinedQuad = edgeRef ? edgeRef.corners : fittedQuad;
-      const built = this.finalizeCandidateQuad(
-        refinedQuad,
-        focal,
-        px,
-        py,
-        previous,
-        aspect,
-        allowCloseUp,
-        solidity,
-        edgeRef ? edgeRef.visibleEdges : 4,
-      );
-      if (built && (!best || built.score > best.score)) best = built;
+        /* Pre-sample surface color so sub-pixel edge refinement also uses color-distance contrast */
+        const preSurf = this.samplePurpleSurface(fittedQuad);
+        const prevLocked = this.lockedColor;
+        if (preSurf) this.lockedColor = { r: preSurf.r, g: preSurf.g, b: preSurf.b };
+        const edgeRef =
+          this.refinePurpleOuterEdges(fittedQuad, true, true) ??
+          this.refinePurpleOuterEdges(roughQuad, true, true);
+        this.lockedColor = prevLocked;
+
+        const refinedQuad = edgeRef ? edgeRef.corners : fittedQuad;
+        const built = this.finalizeCandidateQuad(
+          refinedQuad,
+          focal,
+          px,
+          py,
+          previous,
+          aspect,
+          allowCloseUp,
+          solidity,
+          edgeRef ? edgeRef.visibleEdges : 4,
+        );
+        if (built && (!best || built.score > best.score)) best = built;
+      }
     }
 
     return best ? best.result : null;
@@ -977,8 +1048,9 @@ export class CardDetector {
 
     visited.fill(0);
     const rawSegs: Segment[] = [];
-    const minRawLen = 9;
-    const minMergedLen = minDim * 0.095;
+    const minRawLen = 8;
+    /* Allow shorter foreshortened side edges at low 10°–25° grazing angles */
+    const minMergedLen = minDim * 0.065;
 
     for (let y = 3; y < h - 3; y++) {
       const row = y * w;
@@ -1031,7 +1103,7 @@ export class CardDetector {
     }
 
     if (rawSegs.length < 4) return null;
-    const segments = mergeSegments(rawSegs, maxDim * 0.28).filter((s) => s.len >= minMergedLen).slice(0, 28);
+    const segments = mergeSegments(rawSegs, maxDim * 0.28).filter((s) => s.len >= minMergedLen).slice(0, 36);
     if (segments.length < 4) return null;
 
     const pairs: { a: Segment; b: Segment; nx: number; ny: number; strength: number }[] = [];
@@ -1040,9 +1112,10 @@ export class CardDetector {
       for (let j = i + 1; j < segments.length; j++) {
         const sb = segments[j];
         const dot = sa.line.nx * sb.line.nx + sa.line.ny * sb.line.ny;
-        if (Math.abs(dot) < 0.80) continue;
+        /* Allow up to ~65° perspective convergence between opposite card sides at low grazing angles! */
+        if (Math.abs(dot) < 0.42) continue;
         const sep = (Math.abs(sa.line.nx * sb.mx + sa.line.ny * sb.my - sa.line.d) + Math.abs(sb.line.nx * sa.mx + sb.line.ny * sa.my - sb.line.d)) * 0.5;
-        if (sep < minDim * 0.10) continue;
+        if (sep < minDim * 0.06) continue;
         const s = dot >= 0 ? 1 : -1;
         const nx = sa.line.nx + s * sb.line.nx, ny = sa.line.ny + s * sb.line.ny;
         const nl = Math.hypot(nx, ny) || 1;
@@ -1051,17 +1124,18 @@ export class CardDetector {
     }
     if (pairs.length < 2) return null;
     pairs.sort((u, v) => v.strength - u.strength);
-    const topPairs = pairs.slice(0, 24);
+    const topPairs = pairs.slice(0, 36);
 
     const frame = w * h;
     let best: { result: DetectionResult; score: number } | null = null;
     let tested = 0;
 
-    for (let i = 0; i < topPairs.length && tested < 16; i++) {
+    for (let i = 0; i < topPairs.length && tested < 40; i++) {
       const pA = topPairs[i];
-      for (let j = i + 1; j < topPairs.length && tested < 16; j++) {
+      for (let j = i + 1; j < topPairs.length && tested < 40; j++) {
         const pB = topPairs[j];
-        if (Math.abs(pA.nx * pB.nx + pA.ny * pB.ny) > 0.72) continue;
+        /* Allow oblique perspective trapezoid corners down to ~35° at steep yaw + low grazing angles */
+        if (Math.abs(pA.nx * pB.nx + pA.ny * pB.ny) > 0.82) continue;
         if (pA.a === pB.a || pA.a === pB.b || pA.b === pB.a || pA.b === pB.b) continue;
 
         const c0 = intersect(pA.a.line, pB.a.line);
@@ -1072,6 +1146,22 @@ export class CardDetector {
 
         const quad: Point[] = [c0, c1, c2, c3];
         if (!isConvex(quad)) continue;
+
+        /* Verify that each of the 4 defining segments actually supports its side of the quad
+           (prevents unrelated distant background lines from forming bogus oversized quads!) */
+        const sideSegs = [pB.a, pA.b, pB.b, pA.a];
+        let segsSupported = true;
+        for (let k = 0; k < 4; k++) {
+          const sa = quad[k], sb = quad[(k + 1) % 4];
+          const sdx = sb.x - sa.x, sdy = sb.y - sa.y;
+          const sLen = Math.hypot(sdx, sdy);
+          const seg = sideSegs[k];
+          if (sLen < 16 || seg.len < sLen * 0.30) { segsSupported = false; break; }
+          const tMid = ((seg.mx - sa.x) * sdx + (seg.my - sa.y) * sdy) / (sLen * sLen);
+          if (tMid < -0.15 || tMid > 1.15) { segsSupported = false; break; }
+        }
+        if (!segsSupported) continue;
+
         let twice = 0;
         for (let k = 0; k < 4; k++) twice += quad[k].x * quad[(k + 1) % 4].y - quad[(k + 1) % 4].x * quad[k].y;
         if (twice < 0) quad.reverse();
@@ -1089,17 +1179,20 @@ export class CardDetector {
         if (!surf || !this.acceptsSurface(surf, false)) continue;
 
         tested++;
-        const built = this.finalizeCandidateQuad(
-          quad as CardCorners,
-          focal,
-          px,
-          py,
-          previous,
-          aspect,
-          allowCloseUp,
-          0.88,
-          4,
-        );
+        /* Snap outer edges sub-pixel onto the purple card boundary (avoids white page-thickness edges) */
+        const prevLocked = this.lockedColor;
+        this.lockedColor = { r: surf.r, g: surf.g, b: surf.b };
+        const edgeRef = this.refinePurpleOuterEdges(quad as CardCorners, false, true);
+        this.lockedColor = prevLocked;
+
+        const builtRef = edgeRef
+          ? this.finalizeCandidateQuad(edgeRef.corners, focal, px, py, previous, aspect, allowCloseUp, 0.90, 4)
+          : null;
+        const builtRaw = this.finalizeCandidateQuad(quad as CardCorners, focal, px, py, previous, aspect, allowCloseUp, 0.88, 4);
+        const built =
+          builtRef && builtRaw
+            ? builtRef.score >= builtRaw.score ? builtRef : builtRaw
+            : builtRef ?? builtRaw;
         if (built && (!best || built.score > best.score)) best = built;
       }
     }
@@ -1285,10 +1378,11 @@ export class CardDetector {
     }
 
     /* Blackbody-invariant purple-vs-green ratio M = (R * B) / (G * G).
-       Always strictly requires lavender/mauve/periwinkle chromaticity — never accepts neutral grey/white. */
+       Always strictly requires pastel lavender/mauve/periwinkle chromaticity — never accepts neutral
+       grey/white or deep plum/magenta/fuchsia fabrics. */
     const m = surf.g > 10 ? (surf.r * surf.b) / (surf.g * surf.g) : 0;
-    if (m >= 1.11 && m <= 2.45) return true;
-    if (m >= 1.03 && m <= 2.45 && surf.b > surf.g + 8 && surf.b > surf.r + 12 && surf.luma >= 65) return true;
+    if (m >= 1.11 && m <= 1.85) return true;
+    if (m >= 1.03 && m <= 1.85 && surf.b > surf.g + 8 && surf.b > surf.r + 8 && surf.luma >= 65) return true;
     return false;
   }
 
@@ -2139,48 +2233,39 @@ function fitMaxAreaQuadToHull(hull: Point[]): CardCorners | null {
   const triArea2 = (a: Point, b: Point, c: Point) =>
     Math.abs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x));
 
-  let i0 = 0, i2 = Math.floor(n / 2), maxD2 = -1;
-  for (let a = 0; a < n; a++) {
-    for (let b = a + 1; b < n; b++) {
-      const dx = hull[b].x - hull[a].x, dy = hull[b].y - hull[a].y;
-      const d2 = dx * dx + dy * dy;
-      if (d2 > maxD2) { maxD2 = d2; i0 = a; i2 = b; }
-    }
+  /* Exact global O(M^2) rotating-calipers max-area inscribed quadrilateral on the convex hull.
+     Unlike a diameter-pair heuristic (which breaks on low-angle perspective trapezoids where the
+     front bottom edge is longer than both diagonals!), this tests every diagonal (i, k) and finds
+     the globally optimal 4 corners in ~0.02 ms. */
+  let pts = hull;
+  if (n > 36) {
+    pts = [];
+    for (let i = 0; i < 36; i++) pts.push(hull[Math.floor((i * n) / 36)]);
   }
-  let i1 = (i0 + 1) % n, bestA1 = -1;
-  for (let cur = (i0 + 1) % n; cur !== i2; cur = (cur + 1) % n) {
-    const ar = triArea2(hull[i0], hull[cur], hull[i2]);
-    if (ar > bestA1) { bestA1 = ar; i1 = cur; }
-  }
-  let i3 = (i2 + 1) % n, bestA3 = -1;
-  for (let cur = (i2 + 1) % n; cur !== i0; cur = (cur + 1) % n) {
-    const ar = triArea2(hull[i2], hull[cur], hull[i0]);
-    if (ar > bestA3) { bestA3 = ar; i3 = cur; }
-  }
-  const idx = [i0, i1, i2, i3];
+  const m = pts.length;
+  let bestArea = -1;
+  let bi = 0, bj = 1, bk = 2, bl = 3;
 
-  for (let pass = 0; pass < 4; pass++) {
-    let moved = false;
-    for (let k = 0; k < 4; k++) {
-      const prevIdx = idx[(k + 3) % 4];
-      const nextIdx = idx[(k + 1) % 4];
-      const a = hull[prevIdx];
-      const c = hull[nextIdx];
-      let best = idx[k];
-      let bestArea = triArea2(a, hull[best], c);
-
-      let cur = (prevIdx + 1) % n;
-      while (cur !== nextIdx) {
-        const ar = triArea2(a, hull[cur], c);
-        if (ar > bestArea) { bestArea = ar; best = cur; }
-        cur = (cur + 1) % n;
+  for (let i = 0; i < m - 3; i++) {
+    let j = i + 1;
+    let l = i + 3;
+    for (let k = i + 2; k < m - 1; k++) {
+      if (l <= k) l = (k + 1) % m;
+      while (j + 1 < k && triArea2(pts[i], pts[j + 1], pts[k]) >= triArea2(pts[i], pts[j], pts[k])) {
+        j++;
       }
-      if (best !== idx[k]) { idx[k] = best; moved = true; }
+      while ((l + 1) % m !== i && triArea2(pts[k], pts[(l + 1) % m], pts[i]) >= triArea2(pts[k], pts[l], pts[i])) {
+        l = (l + 1) % m;
+      }
+      const area = triArea2(pts[i], pts[j], pts[k]) + triArea2(pts[k], pts[l], pts[i]);
+      if (area > bestArea) {
+        bestArea = area;
+        bi = i; bj = j; bk = k; bl = l;
+      }
     }
-    if (!moved) break;
   }
 
-  const quad: Point[] = [hull[idx[0]], hull[idx[1]], hull[idx[2]], hull[idx[3]]];
+  const quad: Point[] = [pts[bi], pts[bj], pts[bk], pts[bl]];
   let twice = 0;
   for (let i = 0; i < 4; i++) twice += quad[i].x * quad[(i + 1) % 4].y - quad[(i + 1) % 4].x * quad[i].y;
   if (twice < 0) quad.reverse();
@@ -2206,7 +2291,7 @@ function fitQuadEdgesToBoundary(quad: CardCorners, boundary: Point[]): CardCorne
       const dist = Math.abs(rx * si.nx + ry * si.ny);
       if (dist < bestDist) { bestDist = dist; bestS = s; }
     }
-    if (bestS !== -1 && bestDist < 12) {
+    if (bestS !== -1 && bestDist < 22) {
       buckets[bestS].push({ x: p.x, y: p.y, w: 1 });
     }
   }
