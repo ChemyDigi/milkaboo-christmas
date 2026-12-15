@@ -49,6 +49,8 @@ function explain(error: unknown): { title: string; detail: string } {
   return { title: "That did not work", detail: "Something went wrong while starting the camera. Please try again." };
 }
 
+const MUSIC_SRC = "/soundeffects/starostin-happy-christmas-music-644899.mp3";
+
 /** The Christmas card experience: a greeting, then the camera with the scene growing out of the card's edges. */
 export default function ChristmasExperience() {
   const phone = useSyncExternalStore(subscribePhone, isPhone, isPhoneOnServer);
@@ -196,6 +198,40 @@ export default function ChristmasExperience() {
 
   useEffect(() => stop, [stop]);
 
+  /* Background music for the greeting. Browsers refuse sound before a touch, so it starts on the
+     first tap anywhere (the tap on Open camera counts) and rests while the camera scene is up. */
+  const [muted, setMuted] = useState(false);
+  const music = useRef<HTMLAudioElement | null>(null);
+  const greeting = !preview && phase.name !== "live";
+  useEffect(() => {
+    const audio = new Audio(MUSIC_SRC);
+    audio.loop = true;
+    audio.volume = 0.28;
+    music.current = audio;
+    return () => {
+      audio.pause();
+      music.current = null;
+    };
+  }, []);
+  useEffect(() => {
+    const audio = music.current;
+    if (!audio) return;
+    if (!greeting || muted) {
+      audio.pause();
+      return;
+    }
+    const events = ["pointerdown", "keydown"] as const;
+    const retry = () => {
+      audio.play().then(
+        () => events.forEach((e) => window.removeEventListener(e, retry)),
+        () => {},
+      );
+    };
+    audio.play().catch(() => events.forEach((e) => window.addEventListener(e, retry)));
+    return () => events.forEach((e) => window.removeEventListener(e, retry));
+  }, [greeting, muted]);
+  const musicToggle = greeting ? <MusicToggle muted={muted} onToggle={() => setMuted((m) => !m)} /> : null;
+
   if (preview) {
     return (
       <div className="xmas" data-phase="live">
@@ -214,6 +250,7 @@ export default function ChristmasExperience() {
   if (!phone) {
     return (
       <div className="xmas">
+        {musicToggle}
         <div className="xmas__panel">
           <div className="xmas__card">
             <div className="xmas__sky">
@@ -327,6 +364,7 @@ export default function ChristmasExperience() {
         </div>
       )}
 
+      {!live && musicToggle}
       {!live && (
         <div className="xmas__panel">
           <div className="xmas__card">
@@ -493,6 +531,17 @@ function Steps() {
         <li key={step}>{step}</li>
       ))}
     </ol>
+  );
+}
+
+function MusicToggle({ muted, onToggle }: { muted: boolean; onToggle: () => void }) {
+  return (
+    <button type="button" className="xmas__sound" aria-pressed={muted} aria-label={muted ? "Turn music on" : "Turn music off"} onClick={onToggle}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" />
+        {muted ? <path d="M16 9.5l5 5m0-5l-5 5" /> : <path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11" />}
+      </svg>
+    </button>
   );
 }
 
