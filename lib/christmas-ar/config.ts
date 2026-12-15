@@ -7,7 +7,7 @@ export const AR = {
 
   card: {
     /**
-     * Exact height / width of the purple scalloped scene plane (664 / 1000 = 0.664).
+     * Exact height / width of the final Christmas card scene plane (688 / 1024 = 0.6719).
      */
     aspect: CARD_DESIGN.aspect,
   },
@@ -77,8 +77,8 @@ export const AR = {
     posBeta: 30.0,
     /**
      * How long the scene keeps its place by gyroscope alone after the card leaves the picture, in
-     * seconds. It follows turns of the phone exactly but cannot tell if the phone is carried sideways.
+     * seconds. It follows turns of the phone smoothly and softly blends back on re-entry.
      */
-    holdSeconds: 12,
+    holdSeconds: 25,
   },
 } as const;

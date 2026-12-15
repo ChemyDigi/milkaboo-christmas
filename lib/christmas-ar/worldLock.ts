@@ -132,6 +132,8 @@ export class WorldLock {
   private readonly disagreement = new THREE.Vector3();
   private hasPose = false;
   private glitches = 0;
+  private wasPredicting = false;
+  private reentryRemaining = 0;
 
   /* how well the gyroscope and the camera agree, to notice a phone whose sensor cannot be trusted */
   private residualDeg = 0;
@@ -155,6 +157,8 @@ export class WorldLock {
   reset() {
     this.hasPose = false;
     this.glitches = 0;
+    this.wasPredicting = false;
+    this.reentryRemaining = 0;
     this.disagreement.set(0, 0, 0);
     this.offsetVel.set(0, 0, 0);
   }
@@ -207,7 +211,19 @@ export class WorldLock {
       this.offsetInRoom.copy(measuredPos);
       this.prevRawOffset.copy(measuredPos);
       this.hasPose = true;
+      this.wasPredicting = false;
+      this.reentryRemaining = 0;
     } else {
+      if (this.wasPredicting) {
+        /* Card just re-entered view after looking away: smoothly glide out any sideways-arm drift
+           over ~240 ms instead of triggering a glitch freeze or a 1-frame velocity snap! */
+        this.wasPredicting = false;
+        this.reentryRemaining = 0.24;
+        this.glitches = 0;
+        this.offsetVel.set(0, 0, 0);
+        this.prevRawOffset.copy(measuredPos);
+      }
+
       /* On low grazing angles (|normal.z| < 0.52), camera pitch is much noisier than the phone's gyro:
          lean more heavily on the gyro to hold the card plane rock-solid and never blame the gyro for PnP jitter. */
       const grazingBoost = facing < 0.52 ? 1 + (0.52 - facing) * 4.5 : 1;
@@ -219,33 +235,45 @@ export class WorldLock {
       const angle = 2 * Math.atan2(sinHalf, delta.w);
       const posJump = measuredPos.distanceTo(this.offsetInRoom);
 
-      const isSpike = angle > GLITCH_ANGLE || posJump > GLITCH_POS;
-      const glitch = isSpike && this.glitches < GLITCH_FRAMES;
-      this.glitches = isSpike ? this.glitches + 1 : 0;
-
-      if (!glitch) {
-        const k = sinHalf > 1e-9 ? angle / sinHalf : 2;
-        rotVec.set(delta.x * k, delta.y * k, delta.z * k);
-        /* noise averages out of this; a card that is really being turned leaves a steady remainder */
-        this.disagreement.lerp(rotVec, 1 - Math.exp(-dt / 0.14));
-        const steady = this.disagreement.length() / FOLLOW_ANGLE;
-        const smoothing = (this.options.rotSmoothing * grazingBoost) / (1 + steady * steady);
-        this.cardInRoom.slerp(measuredQuat, 1 - Math.exp(-dt / Math.max(0.015, smoothing)));
-
-        /* only evaluate gyro health on clear, non-grazing sightings where visual PnP is accurate */
-        if (facing >= 0.48) {
-          const angleDeg = THREE.MathUtils.radToDeg(angle);
-          this.residualDeg += (angleDeg - this.residualDeg) * (1 - Math.exp(-dt / 1.0));
-          this.unhealthySeconds = this.residualDeg > 6 ? this.unhealthySeconds + dt : Math.max(0, this.unhealthySeconds - dt);
+      if (this.reentryRemaining > 0) {
+        this.reentryRemaining = Math.max(0, this.reentryRemaining - dt);
+        /* On valid look-back re-entry (rotation agrees within ~26°), softly absorb any translation drift */
+        if (angle < 0.45) {
+          const glide = 1 - Math.exp(-dt / 0.11);
+          this.cardInRoom.slerp(measuredQuat, glide);
+          this.offsetInRoom.lerp(measuredPos, glide);
+          this.prevRawOffset.copy(measuredPos);
+          this.offsetVel.set(0, 0, 0);
         }
+      } else {
+        const isSpike = angle > GLITCH_ANGLE || posJump > GLITCH_POS;
+        const glitch = isSpike && this.glitches < GLITCH_FRAMES;
+        this.glitches = isSpike ? this.glitches + 1 : 0;
 
-        /* position: One-Euro filter in room coordinates (skipped on glitch frames so depth never hops!) */
-        rawVel.subVectors(measuredPos, this.prevRawOffset).multiplyScalar(1 / Math.max(0.008, dt));
-        this.offsetVel.lerp(rawVel, oneEuroAlpha(1.5, dt));
-        const posMin = this.options.posMinCutoff / Math.sqrt(grazingBoost);
-        const cutoff = posMin + (this.options.posBeta / Math.sqrt(grazingBoost)) * this.offsetVel.length();
-        this.offsetInRoom.lerp(measuredPos, oneEuroAlpha(cutoff, dt));
-        this.prevRawOffset.copy(measuredPos);
+        if (!glitch) {
+          const k = sinHalf > 1e-9 ? angle / sinHalf : 2;
+          rotVec.set(delta.x * k, delta.y * k, delta.z * k);
+          /* noise averages out of this; a card that is really being turned leaves a steady remainder */
+          this.disagreement.lerp(rotVec, 1 - Math.exp(-dt / 0.14));
+          const steady = this.disagreement.length() / FOLLOW_ANGLE;
+          const smoothing = (this.options.rotSmoothing * grazingBoost) / (1 + steady * steady);
+          this.cardInRoom.slerp(measuredQuat, 1 - Math.exp(-dt / Math.max(0.015, smoothing)));
+
+          /* only evaluate gyro health on clear, non-grazing sightings where visual PnP is accurate */
+          if (facing >= 0.48) {
+            const angleDeg = THREE.MathUtils.radToDeg(angle);
+            this.residualDeg += (angleDeg - this.residualDeg) * (1 - Math.exp(-dt / 1.0));
+            this.unhealthySeconds = this.residualDeg > 6 ? this.unhealthySeconds + dt : Math.max(0, this.unhealthySeconds - dt);
+          }
+
+          /* position: One-Euro filter in room coordinates (skipped on glitch frames so depth never hops!) */
+          rawVel.subVectors(measuredPos, this.prevRawOffset).multiplyScalar(1 / Math.max(0.008, dt));
+          this.offsetVel.lerp(rawVel, oneEuroAlpha(1.5, dt));
+          const posMin = this.options.posMinCutoff / Math.sqrt(grazingBoost);
+          const cutoff = posMin + (this.options.posBeta / Math.sqrt(grazingBoost)) * this.offsetVel.length();
+          this.offsetInRoom.lerp(measuredPos, oneEuroAlpha(cutoff, dt));
+          this.prevRawOffset.copy(measuredPos);
+        }
       }
     }
 
@@ -260,6 +288,7 @@ export class WorldLock {
   predict(frameTime: number, outPos: THREE.Vector3, outQuat: THREE.Quaternion): boolean {
     if (!this.hasPose) return false;
     if (!this.history.sample(frameTime - this.delayMs, phone)) return false;
+    this.wasPredicting = true;
     this.write(outPos, outQuat);
     return true;
   }

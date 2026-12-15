@@ -285,6 +285,9 @@ export class ArEngine {
       const t0 = performance.now();
       this.track(now, dt);
       this.trackMs += (performance.now() - t0 - this.trackMs) * 0.1;
+    } else if (ready && !this.visualLockFresh && this.placed && !this.locked) {
+      /* While looking away between 30fps video frames, keep updating gyro world lock at 60/120fps */
+      this.holdInWorld(now);
     }
 
     const sinceSeen = now - this.lastSeen;
@@ -586,10 +589,10 @@ export class ArEngine {
   }
 
   /** The card is not in this picture: keep the scene where it was in the room, by gyroscope alone. */
-  private holdInWorld() {
+  private holdInWorld(sampleTime = this.frameTime) {
     this.worldActive = false;
     if (this.locked || !this.placed || !this.world || this.world.degraded) return;
-    if (this.world.predict(this.frameTime, this.worldPosition, this.worldRotation)) {
+    if (this.world.predict(sampleTime, this.worldPosition, this.worldRotation)) {
       this.anchor.position.copy(this.worldPosition);
       this.anchor.quaternion.copy(this.worldRotation);
       this.targetPosition.copy(this.worldPosition);
@@ -653,7 +656,29 @@ export class ArEngine {
         ctx.fillText(`${["TL", "TR", "BR", "BL"][i]}${a?.status === "imagined" ? "*" : ""}`, p.x + 7, p.y - 5);
       });
 
-      /* draw active KLT optical-flow keypoints locked on the purple scalloped surface */
+      /* draw locked bold corner L-brackets (lime squares) and 3 QR finder centers (yellow rings) */
+      if (fiducials?.brackets) {
+        ctx.strokeStyle = "#a3ff12";
+        ctx.lineWidth = 2;
+        for (const bp of fiducials.brackets) {
+          if (!bp) continue;
+          const p = toScreen(bp);
+          ctx.strokeRect(p.x - 5, p.y - 5, 10, 10);
+        }
+      }
+      if (fiducials?.qrFinders) {
+        ctx.strokeStyle = "#ffe066";
+        ctx.lineWidth = 2;
+        for (const qp of fiducials.qrFinders) {
+          if (!qp) continue;
+          const p = toScreen(qp);
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, 6, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+
+      /* draw active KLT optical-flow keypoints locked on the card */
       if (fiducials?.keypoints) {
         ctx.fillStyle = "#00f0ff";
         for (const kp of fiducials.keypoints) {
@@ -676,8 +701,8 @@ export class ArEngine {
       lockLabel,
       `camera ${video.videoWidth}×${video.videoHeight}`,
       `${Math.round(this.fps)} fps, tracker ${this.trackMs.toFixed(1)} ms`,
-      seen && this.visualLockFresh ? `err ${this.lastReproj.toFixed(2)}px${ver ? ` · edges:${ver.visibleEdges}/4 KLT:${ver.kltInliers}` : ""}` : "",
-      seen && this.visualLockFresh && ver ? `purple ${(ver.purpleCoverage * 100).toFixed(0)}% · edge ${(ver.borderContrast * 100).toFixed(0)}%` : "",
+      seen && this.visualLockFresh ? `err ${this.lastReproj.toFixed(2)}px${ver ? ` · L:${ver.bracketCount}/4 KLT:${ver.kltInliers}` : ""}` : "",
+      seen && this.visualLockFresh && ver ? `QR ${(ver.qrScore * 100).toFixed(0)}% · txt ${(ver.textScore * 100).toFixed(0)}% · border ${(ver.borderScore * 100).toFixed(0)}%` : "",
       !this.world || !this.gyro
         ? "world lock off (no motion sensor or ?classic)"
         : this.world.degraded
