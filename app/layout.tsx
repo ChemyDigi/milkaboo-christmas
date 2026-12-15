@@ -1,5 +1,5 @@
 import type { Metadata, Viewport } from "next";
-import { Lato } from "next/font/google";
+import { Lato, Tinos } from "next/font/google";
 import localFont from "next/font/local";
 import "./globals.css";
 import Header from "@/components/Header";
@@ -23,18 +23,27 @@ const lato = Lato({
   display: "swap",
 });
 
+/* the serif of the printed Christmas card (its steps and "Let's Make Some…" lines are set in a Times) */
+const tinos = Tinos({
+  subsets: ["latin"],
+  weight: ["400", "700"],
+  style: ["normal", "italic"],
+  variable: "--font-tinos",
+  display: "swap",
+});
+
 export const metadata: Metadata = {
   title: "Milka Boo",
   description: "Point your phone at your Milka Boo Christmas card and watch it come alive.",
 };
 
 export const viewport: Viewport = {
-  themeColor: "#ebe2f4",
+  themeColor: "#ffffff",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
-    <html lang="en" className={`${bherisi.variable} ${jamoaScript.variable} ${lato.variable}`}>
+    <html lang="en" className={`${bherisi.variable} ${jamoaScript.variable} ${lato.variable} ${tinos.variable}`}>
       <body>
         <Header />
         {children}

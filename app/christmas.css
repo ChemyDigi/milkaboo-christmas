@@ -8,7 +8,7 @@
   z-index: 10;                 /* under the site header, so the logo stays in its corner */
   height: 100dvh;
   overflow: hidden;
-  background: var(--bg);
+  background: #fff;
   color: var(--ink);
   touch-action: none;          /* no pinch or pull-to-refresh while aiming the camera */
   -webkit-user-select: none;
@@ -28,70 +28,291 @@
 .xmas__canvas[hidden] { display: none; }
 .xmas:not([data-phase="live"]) :is(.xmas__video, .xmas__canvas) { visibility: hidden; }
 
-/* ---------- greeting, errors and the desktop note ---------- */
+/* ---------- the greeting: the campaign card, rebuilt as a page ----------
+   The card's front is the sky: logo, the Merry Christmas lettering, the cow among the pines.
+   Its back, the four steps, is printed on the violet snow underneath. Colours are the card's own. */
+.xmas {
+  --xm-ink: #6600a2;         /* the card's text */
+  --xm-dune: #a252e0;        /* where the front dune ends and the ground begins */
+  --xm-deep: #47067c;
+  --xm-frost: #ecd0ff;
+  --xm-card: var(--font-tinos), "Times New Roman", Times, serif;
+}
+/* the greeting shows the logo itself, centred like the card */
+body:has(.xmas__panel) .header { display: none; }
+
 .xmas__panel {
+  --dune-h: clamp(6.5rem, 15vh, 10rem);
+  --peek: 10.25rem;            /* how much of the ground shows under the first screen: the button and one line */
   position: absolute;
   inset: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  color: var(--xm-ink);
+}
+.xmas__card { display: flex; flex-direction: column; min-height: 100%; }
+
+/* ----- sky ----- */
+.xmas__sky {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
-  gap: 1.1rem;
-  padding: calc(var(--header-h) + 1rem) 1.75rem calc(2rem + env(safe-area-inset-bottom));
-  text-align: center;
-  background: radial-gradient(120% 70% at 50% 0%, var(--milk) 0%, var(--bg) 62%);
+  min-height: calc(100vh - var(--peek));
+  min-height: calc(100svh - var(--peek));
+  padding-top: calc(0.9rem + env(safe-area-inset-top));
 }
-.xmas__panel > * { position: relative; }
-.xmas__eyebrow {
-  padding: 0.4rem 1rem;
-  border-radius: var(--radius);
-  background: var(--milk);
-  font-size: var(--step-small);
-  font-weight: 700;
-  letter-spacing: 0.04em;
-}
-.xmas__title {
-  font-size: clamp(2.6rem, 13vw, 4.5rem);
-  font-weight: 400;
-  line-height: 1;
-  letter-spacing: 0;
-}
-.xmas__lead { max-width: 22rem; color: var(--muted); }
-.xmas__note { max-width: 18rem; font-size: var(--step-small); color: var(--muted); }
-.xmas__credits { max-width: 20rem; font-size: 0.6875rem; line-height: 1.4; color: var(--muted); opacity: 0.85; }
-.xmas__credits a { text-decoration: underline; text-underline-offset: 0.15em; }
-.xmas__panel .button { margin-top: 0.5rem; min-width: 12.5rem; }
-.xmas__panel .button:disabled { opacity: 0.7; cursor: default; }
-
-/* slow snowfall behind the greeting: two sheets of scattered flakes, each sliding down by exactly
-   one tile so the loop has no seam */
-.xmas__snow,
-.xmas__snow::after {
-  position: absolute !important;
+/* soft lilac snow, drifting down: two sheets, each sliding by exactly one tile so the loop has no seam */
+.xmas__sky::before,
+.xmas__sky::after {
+  content: "";
+  position: absolute;
   inset: 0;
   pointer-events: none;
   background-image:
-    radial-gradient(circle at 12% 18%, #fff 0 2.5px, transparent 3.5px),
-    radial-gradient(circle at 67% 9%, #fff 0 1.5px, transparent 2.5px),
-    radial-gradient(circle at 38% 52%, #fff 0 2px, transparent 3px),
-    radial-gradient(circle at 88% 61%, #fff 0 3px, transparent 4px),
-    radial-gradient(circle at 21% 83%, #fff 0 1.5px, transparent 2.5px),
-    radial-gradient(circle at 56% 91%, #fff 0 2.5px, transparent 3.5px);
-  background-size: 17rem 17rem;
-  animation: xmas-snow 18s linear infinite;
+    radial-gradient(circle at 14% 22%, rgb(190 130 240 / 0.34) 0 3px, transparent 8px),
+    radial-gradient(circle at 71% 12%, rgb(190 130 240 / 0.2) 0 5px, transparent 12px),
+    radial-gradient(circle at 42% 58%, rgb(190 130 240 / 0.28) 0 2px, transparent 6px),
+    radial-gradient(circle at 88% 66%, rgb(190 130 240 / 0.18) 0 6px, transparent 14px),
+    radial-gradient(circle at 24% 86%, rgb(190 130 240 / 0.26) 0 2.5px, transparent 7px),
+    radial-gradient(circle at 58% 93%, rgb(190 130 240 / 0.3) 0 3px, transparent 8px);
+  background-size: 19rem 19rem;
+  animation: xmas-snow 28s linear infinite;
 }
-.xmas__snow::after {
+.xmas__sky::after {
+  background-size: 13rem 13rem;
+  background-position: 5rem 0;
+  opacity: 0.6;
+  animation: xmas-snow-near 16s linear infinite;
+}
+@keyframes xmas-snow { to { background-position: 0 19rem; } }
+@keyframes xmas-snow-near { to { background-position: 5rem 13rem; } }
+
+.xmas__brand { position: relative; z-index: 1; }
+.xmas__brand img { width: auto; height: clamp(3.25rem, 8.5vh, 5rem); }
+
+/* the lettering is written on from the left, once */
+.xmas__merry {
+  position: relative;
+  z-index: 1;
+  width: min(78vw, 37vh, 24rem);
+  width: min(78vw, 37svh, 24rem);
+  margin: clamp(0.25rem, 1.4vh, 0.9rem) 0 0;
+  -webkit-mask: linear-gradient(90deg, #000 40%, transparent 60%) 0 0 / 250% 100% no-repeat;
+  mask: linear-gradient(90deg, #000 40%, transparent 60%) 0 0 / 250% 100% no-repeat;
+  animation: xmas-write 1.5s cubic-bezier(0.45, 0, 0.25, 1) 0.2s both;
+}
+.xmas__merry img { width: 100%; height: auto; }
+@keyframes xmas-write {
+  from { -webkit-mask-position: 100% 0; mask-position: 100% 0; }
+  to { -webkit-mask-position: 0 0; mask-position: 0 0; }
+}
+
+/* errors take the lettering's place */
+.xmas__trouble {
+  position: relative;
+  z-index: 1;
+  max-width: 23rem;
+  margin-top: 1.25rem;
+  padding-inline: 1.5rem;
+  text-align: center;
+}
+.xmas__title {
+  font-family: var(--xm-card);
+  font-size: clamp(1.9rem, 8vw, 2.5rem);
+  font-weight: 400;
+  line-height: 1.12;
+  letter-spacing: 0;
+}
+.xmas__lead { margin-top: 0.6rem; font-family: var(--xm-card); font-size: 1.125rem; line-height: 1.4; }
+
+/* The scene fills what is left of the sky. Every piece is sized from the scene's height and placed
+   from its own width, so the group keeps its proportions on any screen. Layers, back to front:
+   pines (1), dunes (2), cow (3). */
+.xmas__scene { position: relative; flex: 1 1 0; width: 100%; min-height: 13rem; }
+.xmas__pines {
+  position: absolute;
+  z-index: 1;
+  left: 50%;
+  bottom: calc(var(--dune-h) * 0.44);
+  width: auto;
+  max-width: none;
+  animation: xmas-appear 900ms ease-out 0.35s both;
+}
+.xmas__pines--left { height: min(70%, 22.5rem); translate: -122% 0; }
+.xmas__pines--right { height: min(56%, 18rem); translate: 30% 0; }
+.xmas__cow {
+  position: absolute;
+  z-index: 3;
+  left: 50%;
+  bottom: calc(var(--dune-h) * 0.2);
+  height: min(88%, 30rem);
+  aspect-ratio: 900 / 1251;
+  translate: -47% 0;
+}
+.xmas__cow::before {             /* its shadow on the snow */
   content: "";
-  background-size: 11rem 11rem;
-  background-position: 4rem 0;
-  opacity: 0.7;
-  animation: xmas-snow-near 9s linear infinite;
+  position: absolute;
+  z-index: -1;
+  inset: auto 2% -2.5% 10%;
+  height: 8%;
+  border-radius: 50%;
+  background: radial-gradient(closest-side, rgb(71 6 124 / 0.42), transparent);
 }
-@keyframes xmas-snow {
-  to { background-position: 0 17rem; }
+.xmas__cow img {
+  width: 100%;
+  height: 100%;
+  transform-origin: 50% 100%;
+  animation:
+    xmas-hop 900ms cubic-bezier(0.34, 1.4, 0.64, 1) 0.7s both,
+    xmas-sway 4.8s ease-in-out 1.7s infinite alternate;
 }
-@keyframes xmas-snow-near {
-  to { background-position: 4rem 11rem; }
+@keyframes xmas-appear { from { opacity: 0; } }
+@keyframes xmas-hop { from { opacity: 0; transform: translateY(7%) scale(0.9); } }
+@keyframes xmas-sway { to { transform: rotate(1.6deg); } }
+
+.xmas__dunes {
+  position: relative;
+  z-index: 2;
+  flex: none;
+  display: block;
+  width: 100%;
+  height: var(--dune-h);
+  margin: calc(var(--dune-h) * -1) 0 -1px;
+  pointer-events: none;
+}
+
+/* ----- ground ----- */
+.xmas__ground {
+  --fg: #fff;
+  --fg-soft: rgb(255 255 255 / 0.82);
+  --fg-number: var(--xm-frost);
+  --cta-bg: #fff;
+  --cta-fg: var(--xm-ink);
+  --cta-shadow: rgb(50 0 100 / 0.42);
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 0.25rem 1.5rem calc(2.5rem + env(safe-area-inset-bottom));
+  background: linear-gradient(var(--xm-dune) 0, #8430cc 4rem, #6a14b0 13rem, #560c98 62%, var(--xm-deep) 100%);
+  color: var(--fg);
+  text-align: center;
+}
+.xmas__action { display: flex; flex-direction: column; align-items: center; }
+.xmas__cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.6rem;
+  min-width: 14.5rem;
+  min-height: 3.5rem;
+  padding: 0 2rem;
+  border-radius: var(--radius);
+  background: var(--cta-bg);
+  color: var(--cta-fg);
+  font: 900 1.0625rem/1 var(--font-lato), sans-serif;
+  letter-spacing: 0.01em;
+  box-shadow: 0 0.6rem 1.6rem var(--cta-shadow);
+  transition: transform var(--t-press) var(--ease-out), box-shadow var(--t-hover) ease;
+}
+.xmas__cta svg { width: 1.3rem; height: 1.3rem; }
+.xmas__cta:active { transform: scale(0.97); }
+.xmas__cta:disabled { opacity: 0.78; cursor: default; }
+.xmas__cta:focus-visible { outline: 3px solid var(--fg); outline-offset: 3px; }
+@media (hover: hover) and (pointer: fine) {
+  .xmas__cta:not(:disabled):hover { box-shadow: 0 0.8rem 2rem var(--cta-shadow); transform: translateY(-1px); }
+}
+.xmas__aim { margin-top: 0.7rem; font-family: var(--xm-card); font-style: italic; font-size: 1rem; line-height: 1.3; }
+
+.xmas__magic {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-top: 2.75rem;
+  font-weight: 400;
+  line-height: 1.1;
+  letter-spacing: 0;
+}
+.xmas__magic-line { font-family: var(--xm-card); font-size: 1.5rem; }
+.xmas__magic-script { margin-block: 0.08em 0.04em; font-size: clamp(2.75rem, 12.5vw, 3.5rem); line-height: 1.08; }
+
+.xmas__steps {
+  counter-reset: step;
+  display: grid;
+  gap: 0.8rem;
+  max-width: 21.5rem;
+  margin: 1.6rem 0 0;
+  padding: 0;
+  list-style: none;
+  text-align: left;
+  font-family: var(--xm-card);
+  font-size: 1.1875rem;
+  line-height: 1.3;
+}
+.xmas__steps li { counter-increment: step; display: grid; grid-template-columns: 1.45em 1fr; }
+.xmas__steps li::before { content: counter(step) "."; color: var(--fg-number); }
+
+.xmas__again { margin-top: 2.25rem; }
+.xmas__note { max-width: 19rem; margin-top: 1.4rem; font-size: 0.8125rem; line-height: 1.45; color: var(--fg-soft); }
+.xmas__credits { max-width: 20rem; margin-top: 0.8rem; font-size: 0.6875rem; line-height: 1.45; color: var(--fg-soft); }
+.xmas__credits a { text-decoration: underline; text-underline-offset: 0.15em; }
+
+/* shown instead of the button where there is no phone camera to open */
+.xmas__phone-note {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  max-width: 23rem;
+  margin-top: 0.35rem;
+  padding: 0.8rem 1.15rem 0.8rem 0.9rem;
+  border: 1px solid color-mix(in srgb, var(--fg) 38%, transparent);
+  border-radius: 1.1rem;
+  text-align: left;
+  font-family: var(--xm-card);
+  font-size: 1.0625rem;
+  line-height: 1.3;
+}
+.xmas__phone-note svg { flex: none; width: 1.9rem; height: 1.9rem; }
+
+/* ----- wide screens: the card opened flat, back on the left and front on the right, as it was printed ----- */
+@media (min-width: 60rem) and (min-height: 42rem) {
+  .xmas__panel { --dune-h: clamp(7rem, 17vh, 11rem); overflow: hidden; }
+  .xmas__card { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 100%; height: 100%; }
+  .xmas__sky { grid-area: 1 / 2; min-height: 0; padding-top: clamp(1rem, 3vh, 2rem); }
+  .xmas__sky::before, .xmas__sky::after { left: -100%; }   /* the snow falls over both leaves */
+  .xmas__merry { width: min(34vw, 46vh, 31rem); }
+  .xmas__cow { height: min(86%, 34rem); }
+  .xmas__dunes { grid-area: 1 / 1 / 2 / 3; align-self: end; margin: 0; }
+  .xmas__ground {
+    --fg: var(--xm-ink);
+    --fg-soft: #7f4aa6;
+    --fg-number: var(--xm-ink);
+    --cta-bg: var(--xm-ink);
+    --cta-fg: #fff;
+    --cta-shadow: rgb(102 0 162 / 0.3);
+    position: relative;       /* over the snow */
+    z-index: 1;
+    grid-area: 1 / 1;
+    justify-content: center;
+    padding: 2rem 2rem calc(var(--dune-h) + 0.5rem);
+    background: none;
+  }
+  .xmas__magic { order: 1; margin-top: 0; }
+  .xmas__magic-line { font-size: clamp(1.6rem, 2.3vw, 2.1rem); }
+  .xmas__magic-script { font-size: clamp(3.25rem, 5.4vw, 5rem); }
+  .xmas__steps { order: 2; max-width: 27rem; gap: 0.95rem; margin-top: 1.75rem; font-size: clamp(1.2rem, 1.55vw, 1.4rem); }
+  .xmas__action { order: 3; margin-top: 2rem; }
+  .xmas__phone-note { max-width: 27rem; }
+  .xmas__note { order: 4; margin-top: 1.1rem; }
+  .xmas__credits { order: 5; max-width: 26rem; margin-top: 0.4rem; }
+  .xmas__again { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xmas__sky::before, .xmas__sky::after, .xmas__merry, .xmas__pines, .xmas__cow img { animation: none; }
 }
 
 /* ---------- on top of the camera ---------- */
@@ -202,5 +423,5 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .xmas__snow, .xmas__snow::after, .xmas__reticle { animation: none; }
+  .xmas__reticle { animation: none; }
 }

@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { AR } from "@/lib/christmas-ar/config";
 import { closeCamera, openCamera } from "@/lib/christmas-ar/camera";
@@ -200,11 +201,29 @@ export default function ChristmasExperience() {
     return (
       <div className="xmas">
         <div className="xmas__panel">
-          <p className="xmas__eyebrow">Christmas at Milka Boo</p>
-          <h1 className="xmas__title font-bherisi">Made for your phone</h1>
-          <p className="xmas__lead">
-            Scan the QR code on your Christmas card with your phone camera and watch the card come alive.
-          </p>
+          <div className="xmas__card">
+            <div className="xmas__sky">
+              <BrandMark />
+              <MerryChristmas />
+              <Scene />
+            </div>
+            <Dunes />
+            <div className="xmas__ground">
+              <div className="xmas__action">
+                <p className="xmas__phone-note">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <rect x="6.5" y="2.5" width="11" height="19" rx="2.6" />
+                    <path d="M10.5 18.5h3" />
+                  </svg>
+                  <span>
+                    <strong>Made for your phone.</strong> Scan the QR code on your Christmas card to open the AR filter.
+                  </span>
+                </p>
+              </div>
+              <MagicHeading />
+              <Steps />
+            </div>
+          </div>
         </div>
       </div>
     );
@@ -277,38 +296,191 @@ export default function ChristmasExperience() {
 
       {!live && (
         <div className="xmas__panel">
-          <div className="xmas__snow" aria-hidden="true" />
-          {phase.name === "error" ? (
-            <>
-              <h1 className="xmas__title font-bherisi">{phase.title}</h1>
-              <p className="xmas__lead" role="alert">{phase.detail}</p>
-              <button type="button" className="button" onClick={start}>Try again</button>
-            </>
-          ) : (
-            <>
-              <p className="xmas__eyebrow">Christmas at Milka Boo</p>
-              <h1 className="xmas__title font-bherisi">Merry Christmas</h1>
-              <p className="xmas__lead">
-                Your card is hiding a little surprise. Open the camera, point it at {AR.markerName}, and watch the edges.
-              </p>
-              <button type="button" className="button" onClick={start} disabled={phase.name === "starting"}>
-                {phase.name === "starting" ? "Opening the camera…" : "Open camera"}
-              </button>
-              <p className="xmas__note">The camera picture stays on your phone. Nothing is recorded or uploaded.</p>
-              <p className="xmas__credits">
-                3D models adapted from{" "}
-                {AR.credits.map((credit, i) => (
-                  <span key={credit.url}>
-                    {i > 0 && " and "}
-                    <a href={credit.url} target="_blank" rel="noreferrer">{credit.title}</a> by {credit.author}
-                  </span>
-                ))}
-                , <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a>.
-              </p>
-            </>
-          )}
+          <div className="xmas__card">
+            <div className="xmas__sky">
+              <BrandMark />
+              {phase.name === "error" ? (
+                <div className="xmas__trouble">
+                  <h1 className="xmas__title">{phase.title}</h1>
+                  <p className="xmas__lead" role="alert">{phase.detail}</p>
+                </div>
+              ) : (
+                <MerryChristmas />
+              )}
+              <Scene />
+            </div>
+            <Dunes />
+            <div className="xmas__ground">
+              <div className="xmas__action">
+                <CameraButton phase={phase.name} onClick={start} />
+                {phase.name !== "error" && (
+                  <p className="xmas__aim">Then point it at the QR side of your card.</p>
+                )}
+              </div>
+              {phase.name !== "error" && (
+                <>
+                  <MagicHeading />
+                  <Steps />
+                  <div className="xmas__again">
+                    <CameraButton phase={phase.name} onClick={start} />
+                  </div>
+                  <p className="xmas__note">The camera picture stays on your phone. Nothing is recorded or uploaded.</p>
+                  <p className="xmas__credits">
+                    3D models adapted from{" "}
+                    {AR.credits.map((credit, i) => (
+                      <span key={credit.url}>
+                        {i > 0 && " and "}
+                        <a href={credit.url} target="_blank" rel="noreferrer">{credit.title}</a> by {credit.author}
+                      </span>
+                    ))}
+                    , <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a>.
+                  </p>
+                </>
+              )}
+            </div>
+          </div>
         </div>
       )}
     </div>
+  );
+}
+
+/* ---------- the campaign card, rebuilt as a page ----------
+   Its front (logo, lettering, the cow among the pines) is the sky; its back (the four steps) is
+   printed on the snow underneath. */
+
+function BrandMark() {
+  return (
+    <div className="xmas__brand">
+      <Image src="/images/logo.png" alt="Milka Boo" width={144} height={225} preload />
+    </div>
+  );
+}
+
+function MerryChristmas() {
+  return (
+    <h1 className="xmas__merry">
+      <Image
+        src="/images/christmas/merry-christmas.webp"
+        alt="Merry Christmas"
+        width={860}
+        height={738}
+        sizes="(min-width: 60rem) 34vw, 78vw"
+        preload
+      />
+    </h1>
+  );
+}
+
+/** The pines stand behind the dunes and the cow in front of them, so each is its own layer. */
+function Scene() {
+  return (
+    <div className="xmas__scene">
+      <Image
+        className="xmas__pines xmas__pines--left"
+        src="/images/christmas/pines-left.webp"
+        alt=""
+        width={836}
+        height={1024}
+        sizes="(min-width: 60rem) 20vw, 45vw"
+      />
+      <Image
+        className="xmas__pines xmas__pines--right"
+        src="/images/christmas/pines-right.webp"
+        alt=""
+        width={736}
+        height={811}
+        sizes="(min-width: 60rem) 16vw, 40vw"
+      />
+      <div className="xmas__cow">
+        <Image
+          src="/images/christmas/santa-cow.webp"
+          alt="The Milka Boo cow in a purple Santa suit, waving"
+          width={900}
+          height={1251}
+          sizes="(min-width: 60rem) 24vw, 66vw"
+          preload
+        />
+      </div>
+    </div>
+  );
+}
+
+const DUNE_BACK = "M-60 74 C90 26 250 30 400 56 S660 86 820 52 S1090 20 1260 62";
+const DUNE_MID = "M-60 104 C110 76 280 116 450 96 S720 64 900 94 S1130 116 1260 88";
+const DUNE_FRONT = "M-60 146 C150 118 320 158 540 136 S880 108 1030 134 S1190 148 1260 130";
+const DUNE_FILL = " V300 H-60 Z";
+
+/** Three soft snow dunes in the card's violet; stretched to the page width, lit along each crest. */
+function Dunes() {
+  return (
+    <svg className="xmas__dunes" viewBox="0 0 1200 240" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <linearGradient id="xmas-dune-back" gradientUnits="userSpaceOnUse" x1="0" y1="22" x2="0" y2="96">
+          <stop offset="0" stopColor="#f6e6ff" />
+          <stop offset="1" stopColor="#c88df5" />
+        </linearGradient>
+        <linearGradient id="xmas-dune-mid" gradientUnits="userSpaceOnUse" x1="0" y1="66" x2="0" y2="140">
+          <stop offset="0" stopColor="#ebc8ff" />
+          <stop offset="1" stopColor="#b56eec" />
+        </linearGradient>
+        <linearGradient id="xmas-dune-front" gradientUnits="userSpaceOnUse" x1="0" y1="110" x2="0" y2="196">
+          <stop offset="0" stopColor="#dcaafb" />
+          <stop offset="1" stopColor="#a252e0" />
+        </linearGradient>
+        <filter id="xmas-dune-soft" x="-5%" y="-40%" width="110%" height="180%">
+          <feGaussianBlur stdDeviation="2.2" />
+        </filter>
+        <filter id="xmas-dune-mist" x="-5%" y="-200%" width="110%" height="500%">
+          <feGaussianBlur stdDeviation="7" />
+        </filter>
+      </defs>
+      <path d={DUNE_BACK} fill="none" stroke="#f3deff" strokeWidth="26" filter="url(#xmas-dune-mist)" />
+      <path d={DUNE_BACK + DUNE_FILL} fill="url(#xmas-dune-back)" filter="url(#xmas-dune-soft)" />
+      <path d={DUNE_MID} fill="none" stroke="#fff" strokeOpacity="0.8" strokeWidth="12" filter="url(#xmas-dune-mist)" />
+      <path d={DUNE_MID + DUNE_FILL} fill="url(#xmas-dune-mid)" filter="url(#xmas-dune-soft)" />
+      <path d={DUNE_FRONT} fill="none" stroke="#fff" strokeOpacity="0.65" strokeWidth="10" filter="url(#xmas-dune-mist)" />
+      <path d={DUNE_FRONT + DUNE_FILL} fill="url(#xmas-dune-front)" filter="url(#xmas-dune-soft)" />
+    </svg>
+  );
+}
+
+function MagicHeading() {
+  return (
+    <h2 className="xmas__magic">
+      <span className="xmas__magic-line">Let&rsquo;s Make Some</span>
+      <span className="xmas__magic-script font-jamoa">Christmas Magic</span>
+      <span className="xmas__magic-line">with Milka Boo!</span>
+    </h2>
+  );
+}
+
+/* word for word from the printed card */
+const STEPS = [
+  "Write your creative Christmas wish!",
+  "Scan the QR code on the other side.",
+  "Try our Christmas AR filter and snap a picture!",
+  "Submit your picture and stand a chance to be one of our lucky winners!",
+];
+
+function Steps() {
+  return (
+    <ol className="xmas__steps">
+      {STEPS.map((step) => (
+        <li key={step}>{step}</li>
+      ))}
+    </ol>
+  );
+}
+
+function CameraButton({ phase, onClick }: { phase: Phase["name"]; onClick: () => void }) {
+  return (
+    <button type="button" className="xmas__cta" onClick={onClick} disabled={phase === "starting"}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M3.5 8.5a2 2 0 0 1 2-2h1.8l1.2-2h7l1.2 2h1.8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" />
+        <circle cx="12" cy="12.8" r="3.4" />
+      </svg>
+      {phase === "starting" ? "Opening the camera…" : phase === "error" ? "Try again" : "Open camera"}
+    </button>
   );
 }
