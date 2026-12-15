@@ -337,7 +337,7 @@ export async function createChristmasScene(): Promise<ChristmasScene> {
   lanternWarmLight.position.set(0, 0.11, 0.18);
   table.add(lanternWarmLight);
 
-  /* ---------- emissive materials for bulbs & central tree star topper ---------- */
+  /* ---------- emissive material for fairy-light bulbs ---------- */
   const baseMat = piece("tree").mesh.material as THREE.MeshStandardMaterial;
   const bulbGlow = baseMat.clone();
   bulbGlow.emissive.set("#fff4dc");
@@ -345,14 +345,6 @@ export async function createChristmasScene(): Promise<ChristmasScene> {
   bulbGlow.emissiveIntensity = 1.05;
   bulbGlow.roughness = 0.28;
   disposables.push(bulbGlow);
-
-  const starGlow = baseMat.clone();
-  starGlow.emissive.set("#f2dc94");
-  starGlow.emissiveMap = baseMat.map;
-  starGlow.emissiveIntensity = 0.75;
-  starGlow.roughness = 0.24;
-  starGlow.metalness = 0.24;
-  disposables.push(starGlow);
 
   /* ---------- seamless card grounding: shadow catcher + sculpted 3D snow blanket ---------- */
   const shadowCatcherGeo = new THREE.PlaneGeometry(0.98, 2 * HZ - 0.01);
@@ -418,7 +410,6 @@ export async function createChristmasScene(): Promise<ChristmasScene> {
       body.castShadow = !item.lift;
       body.receiveShadow = true;
       if (item.piece === "lightString") body.material = bulbGlow;
-      if (item.piece === "star") body.material = starGlow;
       turned.add(body);
     }
 
@@ -426,20 +417,6 @@ export async function createChristmasScene(): Promise<ChristmasScene> {
       const lights = piece("treeLights").mesh.clone();
       lights.material = bulbGlow;
       turned.add(lights);
-
-      /* crown the central hero tree with a glowing golden star topper */
-      if (i === 0) {
-        const starPiece = piece("star");
-        const starHolder = new THREE.Group();
-        const starMesh = starPiece.mesh.clone();
-        starMesh.material = starGlow;
-        starHolder.add(starMesh);
-        /* keep starMesh's quantized local transform intact; scale/position the wrapper cleanly */
-        const starScale = (0.058 / starPiece.height) / k;
-        starHolder.scale.setScalar(starScale);
-        starHolder.position.set(0, height * 0.95, 0);
-        turned.add(starHolder);
-      }
     }
 
     pivot.add(turned);
@@ -856,9 +833,8 @@ export async function createChristmasScene(): Promise<ChristmasScene> {
     aoMaterial.opacity = shadowAlpha * 0.85;
     shadowCatcherMat.opacity = shadowStrength * shadowAlpha;
 
-    /* softly glowing bulbs & golden star (stand out even more vividly in dim cozy rooms) */
+    /* softly glowing bulbs (stand out even more vividly in dim cozy rooms) */
     bulbGlow.emissiveIntensity = (t < 0.5 ? 0.45 : 1.0 + 0.28 * Math.sin(time * 3.4)) * dimGlowBoost;
-    starGlow.emissiveIntensity = (0.72 + 0.25 * Math.sin(time * 4.2)) * dimGlowBoost;
 
     /* 4 corner anchor brackets shimmer crisply on lock-in, then fade out */
     cornerAnchors.update(time, t, fit);
@@ -1738,10 +1714,10 @@ function createFairyLights(): FairyLights {
     const at = 0.25 + tr.order * (SPARK_TRAVEL - 0.35) + 0.15;
 
     if (tr.hero) {
-      /* radiant star halo crowning the grand central Christmas tree */
+      /* radiant star halo crowning the grand central Christmas tree's built-in star */
       bulbs.push({
         x: tr.x,
-        y: baseY + tr.h * 1.03,
+        y: baseY + tr.h * 0.96,
         z: tr.z,
         color: [1.0, 0.92, 0.44],
         size: 0.165,
