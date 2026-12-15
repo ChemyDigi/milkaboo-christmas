@@ -62,27 +62,4 @@ export const AR = {
 
   /** How long the scene holds its place after the card is lost before it folds away, in seconds. */
   holdAfterLoss: 0.55,
-
-  /**
-   * World lock (lib/christmas-ar/worldLock.ts): with the phone's gyroscope the scene is held still in
-   * the room, the way a native AR lens holds an object, instead of being smoothed relative to the
-   * phone. Used whenever the visitor's phone reports motion; otherwise the filter above is used.
-   * Add ?classic to the address to switch it off and compare.
-   */
-  world: {
-    enabled: true,
-    /**
-     * Seconds over which the card's orientation in the room is averaged. Higher = steadier models;
-     * lower = quicker to follow a card that is itself being picked up and turned.
-     */
-    rotSmoothing: 0.3,
-    /** One-Euro filter for the card's position in the room. Turning the phone does not pass through it. */
-    posMinCutoff: 2.0,
-    posBeta: 30.0,
-    /**
-     * How long the scene keeps its place by gyroscope alone after the card leaves the picture, in
-     * seconds. It follows turns of the phone smoothly and softly blends back on re-entry.
-     */
-    holdSeconds: 25,
-  },
 } as const;
