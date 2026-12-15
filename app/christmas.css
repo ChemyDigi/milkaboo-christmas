@@ -43,7 +43,7 @@ body:has(.xmas__panel) .header { display: none; }
 
 .xmas__panel {
   --dune-h: clamp(6.5rem, 15vh, 10rem);
-  --peek: 10.25rem;            /* how much of the ground shows under the first screen: the button and one line */
+  --peek: 6.9rem;              /* how much of the ground shows under the first screen: the heading's first two lines */
   position: absolute;
   inset: 0;
   overflow-x: hidden;
@@ -201,7 +201,8 @@ body:has(.xmas__panel) .header { display: none; }
   color: var(--fg);
   text-align: center;
 }
-.xmas__action { display: flex; flex-direction: column; align-items: center; }
+.xmas__action { display: flex; flex-direction: column; align-items: center; margin-top: 2.25rem; }
+.xmas__action:first-child { margin-top: 0; }   /* alone on the error screen */
 .xmas__cta {
   display: inline-flex;
   align-items: center;
@@ -231,7 +232,7 @@ body:has(.xmas__panel) .header { display: none; }
   display: flex;
   flex-direction: column;
   align-items: center;
-  margin-top: 2.75rem;
+  margin-top: 0.9rem;
   font-weight: 400;
   line-height: 1.1;
   letter-spacing: 0;
@@ -255,10 +256,8 @@ body:has(.xmas__panel) .header { display: none; }
 .xmas__steps li { counter-increment: step; display: grid; grid-template-columns: 1.45em 1fr; }
 .xmas__steps li::before { content: counter(step) "."; color: var(--fg-number); }
 
-.xmas__again { margin-top: 2.25rem; }
 .xmas__note { max-width: 19rem; margin-top: 1.4rem; font-size: 0.8125rem; line-height: 1.45; color: var(--fg-soft); }
-.xmas__credits { max-width: 20rem; margin-top: 0.8rem; font-size: 0.6875rem; line-height: 1.45; color: var(--fg-soft); }
-.xmas__credits a { text-decoration: underline; text-underline-offset: 0.15em; }
+.xmas__made { margin-top: 2.25rem; font-size: 0.8125rem; font-weight: 700; letter-spacing: 0.01em; color: var(--fg-soft); }
 
 /* shown instead of the button where there is no phone camera to open */
 .xmas__phone-note {
@@ -300,15 +299,14 @@ body:has(.xmas__panel) .header { display: none; }
     padding: 2rem 2rem calc(var(--dune-h) + 0.5rem);
     background: none;
   }
-  .xmas__magic { order: 1; margin-top: 0; }
+  .xmas__magic { margin-top: 0; }
   .xmas__magic-line { font-size: clamp(1.6rem, 2.3vw, 2.1rem); }
   .xmas__magic-script { font-size: clamp(3.25rem, 5.4vw, 5rem); }
-  .xmas__steps { order: 2; max-width: 27rem; gap: 0.95rem; margin-top: 1.75rem; font-size: clamp(1.2rem, 1.55vw, 1.4rem); }
-  .xmas__action { order: 3; margin-top: 2rem; }
+  .xmas__steps { max-width: 27rem; gap: 0.95rem; margin-top: 1.75rem; font-size: clamp(1.2rem, 1.55vw, 1.4rem); }
+  .xmas__action { margin-top: 2rem; }
   .xmas__phone-note { max-width: 27rem; }
-  .xmas__note { order: 4; margin-top: 1.1rem; }
-  .xmas__credits { order: 5; max-width: 26rem; margin-top: 0.4rem; }
-  .xmas__again { display: none; }
+  .xmas__note { margin-top: 1.1rem; }
+  .xmas__made { margin-top: 1.5rem; }
 }
 
 @media (prefers-reduced-motion: reduce) {

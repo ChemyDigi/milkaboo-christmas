@@ -209,6 +209,8 @@ export default function ChristmasExperience() {
             </div>
             <Dunes />
             <div className="xmas__ground">
+              <MagicHeading />
+              <Steps />
               <div className="xmas__action">
                 <p className="xmas__phone-note">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -220,8 +222,7 @@ export default function ChristmasExperience() {
                   </span>
                 </p>
               </div>
-              <MagicHeading />
-              <Steps />
+              <MadeBy />
             </div>
           </div>
         </div>
@@ -311,32 +312,22 @@ export default function ChristmasExperience() {
             </div>
             <Dunes />
             <div className="xmas__ground">
-              <div className="xmas__action">
-                <CameraButton phase={phase.name} onClick={start} />
-                {phase.name !== "error" && (
-                  <p className="xmas__aim">Then point it at the QR side of your card.</p>
-                )}
-              </div>
-              {phase.name !== "error" && (
+              {phase.name === "error" ? (
+                <div className="xmas__action">
+                  <CameraButton phase={phase.name} onClick={start} />
+                </div>
+              ) : (
                 <>
                   <MagicHeading />
                   <Steps />
-                  <div className="xmas__again">
+                  <div className="xmas__action">
                     <CameraButton phase={phase.name} onClick={start} />
+                    <p className="xmas__aim">Then point it at the QR side of your card.</p>
                   </div>
                   <p className="xmas__note">The camera picture stays on your phone. Nothing is recorded or uploaded.</p>
-                  <p className="xmas__credits">
-                    3D models adapted from{" "}
-                    {AR.credits.map((credit, i) => (
-                      <span key={credit.url}>
-                        {i > 0 && " and "}
-                        <a href={credit.url} target="_blank" rel="noreferrer">{credit.title}</a> by {credit.author}
-                      </span>
-                    ))}
-                    , <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a>.
-                  </p>
                 </>
               )}
+              <MadeBy />
             </div>
           </div>
         </div>
@@ -470,6 +461,14 @@ function Steps() {
         <li key={step}>{step}</li>
       ))}
     </ol>
+  );
+}
+
+function MadeBy() {
+  return (
+    <p className="xmas__made">
+      Made by <span aria-hidden="true">❤️</span> Alchemy
+    </p>
   );
 }
 
