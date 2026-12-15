@@ -1761,13 +1761,13 @@ function createFairyLights(): FairyLights {
     const at = 0.25 + tr.order * (SPARK_TRAVEL - 0.35) + 0.15;
 
     if (tr.hero) {
-      /* radiant star halo crowning the grand central Christmas tree's built-in star */
+      /* subtle warm glow centered right on the hero tree's single built-in star */
       bulbs.push({
         x: tr.x,
-        y: baseY + tr.h * 0.96,
+        y: baseY + tr.h * 0.92,
         z: tr.z,
         color: [1.0, 0.92, 0.44],
-        size: 0.165,
+        size: 0.068,
         phase: 0.4,
         at,
         kind: "snow",
