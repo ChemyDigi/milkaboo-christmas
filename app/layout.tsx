@@ -35,6 +35,11 @@ const tinos = Tinos({
 export const metadata: Metadata = {
   title: "Milka Boo",
   description: "Point your phone at your Milka Boo Christmas card and watch it come alive.",
+  appleWebApp: {
+    capable: true,
+    title: "Milka Boo",
+    statusBarStyle: "default",
+  },
 };
 
 export const viewport: Viewport = {
