@@ -7,7 +7,9 @@ import {
   type CardLightSample,
   type TrackedFiducials,
 } from "./cardTracker";
-import { createChristmasScene, type ChristmasScene } from "./scene";
+import { createChristmasScene, preloadChristmasAssets, type ChristmasScene } from "./scene";
+
+export { preloadChristmasAssets };
 
 export type TrackingState = "searching" | "too-close" | "tracking";
 
@@ -19,6 +21,8 @@ export type ArEngineOptions = {
   onTracking: (state: TrackingState) => void;
   /** optional canvas, same box as the video, to outline what the tracker sees */
   debug?: HTMLCanvasElement | null;
+  /** optional abort signal to cancel before creating a WebGL context */
+  signal?: AbortSignal;
 };
 
 /**
@@ -107,9 +111,23 @@ export class ArEngine {
   private trackMs = 0;
   private dprCap = 2;
   private lowFpsSeconds = 0;
+  private contextLost = false;
   private disposed = false;
 
+  private readonly onContextLost = (event: Event) => {
+    event.preventDefault();
+    this.contextLost = true;
+  };
+
+  private readonly onContextRestored = () => {
+    this.contextLost = false;
+    this.hasFreshVideoFrame = true;
+  };
+
   private constructor(private readonly options: ArEngineOptions, private readonly content: ChristmasScene) {
+    options.canvas.addEventListener("webglcontextlost", this.onContextLost);
+    options.canvas.addEventListener("webglcontextrestored", this.onContextRestored);
+
     this.renderer = new THREE.WebGLRenderer({
       canvas: options.canvas,
       alpha: true,
@@ -156,6 +174,10 @@ export class ArEngine {
 
   static async create(options: ArEngineOptions): Promise<ArEngine> {
     const content = await createChristmasScene();
+    if (options.signal?.aborted) {
+      content.dispose();
+      throw new DOMException("AR engine initialization cancelled", "AbortError");
+    }
     const engine = new ArEngine(options, content);
     engine.lastTick = performance.now();
     engine.raf = requestAnimationFrame(engine.tick);
@@ -222,6 +244,8 @@ export class ArEngine {
   dispose() {
     this.disposed = true;
     cancelAnimationFrame(this.raf);
+    this.options.canvas.removeEventListener("webglcontextlost", this.onContextLost);
+    this.options.canvas.removeEventListener("webglcontextrestored", this.onContextRestored);
     const video = this.options.video as HTMLVideoElement & { cancelVideoFrameCallback?: (id: number) => void };
     if (this.videoFrameHandle && typeof video.cancelVideoFrameCallback === "function") {
       video.cancelVideoFrameCallback(this.videoFrameHandle);
@@ -231,12 +255,14 @@ export class ArEngine {
     this.fgSnow.dispose();
     this.envMap.dispose();
     this.renderer.dispose();
+    /* Immediately return the GPU WebGL context slot so repeated sessions on mobile never stall */
+    this.renderer.forceContextLoss();
   }
 
   private tick = (now: number) => {
     if (this.disposed) return;
     this.raf = requestAnimationFrame(this.tick);
-    if (this.paused) return;
+    if (this.paused || this.contextLost) return;
     const dt = Math.min(0.1, Math.max(0.001, (now - this.lastTick) / 1000));
     this.lastTick = now;
     this.clock += dt;

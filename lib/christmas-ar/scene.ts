@@ -221,12 +221,66 @@ function topGarlandY(x: number, fit: number): number {
   return topY - sag;
 }
 
+const GLB_FETCH_TIMEOUT_MS = 12000;
+const glbCache = new Map<string, Promise<ArrayBuffer>>();
+
+async function fetchGlbWithRetry(url: string): Promise<ArrayBuffer> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), GLB_FETCH_TIMEOUT_MS);
+    try {
+      const res = await fetch(url, {
+        signal: controller.signal,
+        /* On retry, bypass a potentially stalled HTTP cache/socket entry */
+        cache: attempt === 0 ? "default" : "no-store",
+      });
+      if (!res.ok) throw new Error(`Failed to fetch ${url} (${res.status})`);
+      return await res.arrayBuffer();
+    } catch (error) {
+      if (attempt === 1) throw error;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+  throw new Error(`Failed to fetch ${url}`);
+}
+
+function loadGlbBuffer(url: string): Promise<ArrayBuffer> {
+  const existing = glbCache.get(url);
+  if (existing) return existing;
+  const pending = fetchGlbWithRetry(url).catch((error) => {
+    /* Never cache a rejected fetch so future attempts can retry cleanly */
+    glbCache.delete(url);
+    throw error;
+  });
+  glbCache.set(url, pending);
+  return pending;
+}
+
+/**
+ * Warms up all 3D GLB model buffers in memory and awaits Meshopt WASM readiness
+ * while the visitor is on the greeting card, so opening the camera needs zero network wait.
+ */
+export function preloadChristmasAssets(): Promise<void> {
+  const urls = [...AR.models, AR.animated.santa, AR.animated.elf];
+  return Promise.all([
+    MeshoptDecoder.ready,
+    ...urls.map((url) => loadGlbBuffer(url)),
+  ]).then(() => undefined);
+}
+
 export async function createChristmasScene(): Promise<ChristmasScene> {
   const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
+  await MeshoptDecoder.ready;
+  const parseGlb = async (url: string) => {
+    const buffer = await loadGlbBuffer(url);
+    /* Pass a fresh slice so GLTFLoader never detaches or mutates our cached ArrayBuffer */
+    return loader.parseAsync(buffer.slice(0), "");
+  };
   const [files, santaFile, elfFile] = await Promise.all([
-    Promise.all(AR.models.map((url) => loader.loadAsync(url))),
-    loader.loadAsync(AR.animated.santa),
-    loader.loadAsync(AR.animated.elf),
+    Promise.all(AR.models.map(parseGlb)),
+    parseGlb(AR.animated.santa),
+    parseGlb(AR.animated.elf),
   ]);
   const disposables: { dispose(): void }[] = [];
 

@@ -3,8 +3,27 @@
 import Image from "next/image";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { AR } from "@/lib/christmas-ar/config";
-import { closeCamera, openCamera } from "@/lib/christmas-ar/camera";
+import { closeCamera, openCamera, stopStream } from "@/lib/christmas-ar/camera";
 import type { ArEngine, TrackingState } from "@/lib/christmas-ar/engine";
+
+let engineModulePromise: Promise<typeof import("@/lib/christmas-ar/engine")> | null = null;
+function loadEngineModule() {
+  if (!engineModulePromise) {
+    engineModulePromise = import("@/lib/christmas-ar/engine").catch((err) => {
+      engineModulePromise = null;
+      throw err;
+    });
+  }
+  return engineModulePromise;
+}
+
+function warmupAr() {
+  loadEngineModule()
+    .then(({ preloadChristmasAssets }) => preloadChristmasAssets())
+    .catch(() => {
+      /* non-fatal: actual AR startup will retry and report any real failure */
+    });
+}
 
 type Phase =
   | { name: "intro" }
@@ -46,6 +65,9 @@ function explain(error: unknown): { title: string; detail: string } {
   if (name === "NotReadableError" || name === "AbortError") {
     return { title: "The camera is busy", detail: "Close other apps that are using the camera, then try again." };
   }
+  if (name === "TimeoutError") {
+    return { title: "The camera took too long", detail: "Tap below to try opening the camera again." };
+  }
   return { title: "That did not work", detail: "Something went wrong while starting the camera. Please try again." };
 }
 
@@ -72,6 +94,9 @@ export default function ChristmasExperience() {
   const [scrolled, setScrolled] = useState(false);
   /* how many times the card has been found since the camera opened: the greeting is for the first */
   const [finds, setFinds] = useState(0);
+  /* increments for each live camera session so every open gets a fresh WebGL canvas */
+  const [liveSession, setLiveSession] = useState(0);
+  const [engineReady, setEngineReady] = useState(false);
 
   const video = useRef<HTMLVideoElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -79,9 +104,36 @@ export default function ChristmasExperience() {
   const debugCanvas = useRef<HTMLCanvasElement>(null);
   const groundRef = useRef<HTMLDivElement>(null);
   const engine = useRef<ArEngine | null>(null);
+  const music = useRef<HTMLAudioElement | null>(null);
   const capturedUrl = useRef<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const phaseRef = useRef<Phase>(phase);
+  const capturedRef = useRef(captured);
   /* bumps on every start and stop, so a start that finishes late can tell it has been overtaken */
   const run = useRef(0);
+
+  useEffect(() => {
+    phaseRef.current = phase;
+  }, [phase]);
+
+  useEffect(() => {
+    capturedRef.current = captured;
+  }, [captured]);
+
+  /* Preload Three.js + GLB models in the background while the visitor reads the greeting card */
+  useEffect(() => {
+    if (!phone || preview) return;
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === "function") {
+      const idleId = win.requestIdleCallback(() => warmupAr(), { timeout: 900 });
+      return () => win.cancelIdleCallback?.(idleId);
+    }
+    const timer = window.setTimeout(warmupAr, 450);
+    return () => window.clearTimeout(timer);
+  }, [phone, preview]);
 
   useEffect(() => {
     if (!preview || !previewCanvas.current) return;
@@ -102,21 +154,19 @@ export default function ChristmasExperience() {
     };
   }, [preview]);
 
-  const clearCapture = useCallback(() => {
-    if (capturedUrl.current) {
-      URL.revokeObjectURL(capturedUrl.current);
-      capturedUrl.current = null;
-    }
-    setCaptured(null);
-    setSavedNotice(false);
-    setFbGuide("closed");
-    engine.current?.setPaused(false);
+  const releaseLiveCamera = useCallback(() => {
+    run.current++;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    engine.current?.dispose();
+    engine.current = null;
+    setEngineReady(false);
+    setLiveSession(0);
+    closeCamera(video.current);
   }, []);
 
   const stop = useCallback(() => {
-    run.current++;
-    engine.current?.dispose();
-    engine.current = null;
+    releaseLiveCamera();
     if (capturedUrl.current) {
       URL.revokeObjectURL(capturedUrl.current);
       capturedUrl.current = null;
@@ -124,8 +174,7 @@ export default function ChristmasExperience() {
     setCaptured(null);
     setSavedNotice(false);
     setFbGuide("closed");
-    closeCamera(video.current);
-  }, []);
+  }, [releaseLiveCamera]);
 
   const snapPhoto = useCallback(async () => {
     const eng = engine.current;
@@ -194,10 +243,13 @@ export default function ChristmasExperience() {
 
   const start = useCallback(async () => {
     const videoEl = video.current;
-    const canvasEl = canvas.current;
-    if (!videoEl || !canvasEl) return;
+    if (!videoEl) return;
+    /* Pause greeting music synchronously so audio playback never contends with camera hardware startup */
+    music.current?.pause();
     stop();
     const mine = run.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
     const params = new URLSearchParams(window.location.search);
     /* add ?debug to the address to outline what the tracker sees */
     const wantDebug = params.has("debug");
@@ -205,37 +257,128 @@ export default function ChristmasExperience() {
     setTracking("searching");
     setFinds(0);
     setPhase({ name: "starting" });
+    /* Make sure 3D engine & GLB assets are warming up in parallel with the camera prompt */
+    warmupAr();
     try {
-      /* the 3D code is fetched while the visitor answers the camera prompt */
-      const [stream, { ArEngine }] = await Promise.all([openCamera(videoEl), import("@/lib/christmas-ar/engine")]);
-      if (mine !== run.current) return;
-      const made = await ArEngine.create({
-        video: videoEl,
-        canvas: canvasEl,
-        onTracking: (state) => {
-          setTracking(state);
-          if (state === "tracking") setFinds((n) => n + 1);
-        },
-        debug: wantDebug ? debugCanvas.current : null,
-      });
+      const stream = await openCamera(videoEl, controller.signal);
       if (mine !== run.current) {
-        made.dispose();
+        stopStream(stream);
         return;
       }
-      engine.current = made;
       /* the phone took the camera away (a call, another app): offer to start again */
       stream.getVideoTracks()[0]?.addEventListener("ended", () => {
         if (mine !== run.current) return;
+        if (capturedRef.current) {
+          releaseLiveCamera();
+          return;
+        }
         stop();
         setPhase({ name: "error", title: "The camera stopped", detail: "Tap below to open it again." });
       });
+      /* Show the live camera feed immediately while ArEngine attaches on top */
+      setLiveSession(mine);
       setPhase({ name: "live" });
     } catch (error) {
       if (mine !== run.current) return;
       stop();
       setPhase({ name: "error", ...explain(error) });
     }
-  }, [stop]);
+  }, [releaseLiveCamera, stop]);
+
+  const clearCapture = useCallback(() => {
+    if (capturedUrl.current) {
+      URL.revokeObjectURL(capturedUrl.current);
+      capturedUrl.current = null;
+    }
+    setCaptured(null);
+    setSavedNotice(false);
+    setFbGuide("closed");
+    if (engine.current) {
+      engine.current.setPaused(false);
+    } else {
+      /* Camera was released while the visitor switched tabs/apps: reopen cleanly on Retake */
+      void start();
+    }
+  }, [start]);
+
+  /* Mount ArEngine onto the fresh live-session canvas without blocking camera reveal */
+  useEffect(() => {
+    if (liveSession === 0) return;
+    const videoEl = video.current;
+    const canvasEl = canvas.current;
+    if (!videoEl || !canvasEl) return;
+
+    const session = liveSession;
+    const controller = new AbortController();
+    let active = true;
+
+    loadEngineModule()
+      .then(({ ArEngine }) => {
+        if (!active || session !== run.current) return null;
+        return ArEngine.create({
+          video: videoEl,
+          canvas: canvasEl,
+          signal: controller.signal,
+          onTracking: (state) => {
+            setTracking(state);
+            if (state === "tracking") setFinds((n) => n + 1);
+          },
+          debug: debug ? debugCanvas.current : null,
+        });
+      })
+      .then((made) => {
+        if (!made) return;
+        if (!active || session !== run.current) {
+          made.dispose();
+          return;
+        }
+        engine.current = made;
+        setEngineReady(true);
+      })
+      .catch((error) => {
+        if (!active || session !== run.current || controller.signal.aborted) return;
+        stop();
+        setPhase({ name: "error", ...explain(error) });
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+      if (engine.current) {
+        engine.current.dispose();
+        engine.current = null;
+      }
+      setEngineReady(false);
+    };
+  }, [liveSession, debug, stop]);
+
+  /* Always release camera & WebGL when backgrounding/switching tabs or entering BFCache so
+     reopening the camera never stalls waiting on a lingering OS camera session. */
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "hidden") return;
+      const current = phaseRef.current.name;
+      if (current !== "live" && current !== "starting") return;
+      if (capturedRef.current) {
+        releaseLiveCamera();
+        return;
+      }
+      stop();
+      setPhase({ name: "intro" });
+    };
+
+    const onPageHide = () => {
+      stop();
+      setPhase({ name: "intro" });
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pagehide", onPageHide);
+    };
+  }, [releaseLiveCamera, stop]);
 
   useEffect(() => stop, [stop]);
 
@@ -245,13 +388,12 @@ export default function ChristmasExperience() {
   const [muted, setMuted] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
-  const music = useRef<HTMLAudioElement | null>(null);
-  const greeting = !preview && phase.name !== "live";
+  const greeting = !preview && phase.name === "intro";
   useEffect(() => {
     const audio = new Audio(MUSIC_SRC);
     audio.loop = true;
     audio.volume = 0.28;
-    audio.preload = "auto";
+    audio.preload = "metadata";
     audio.setAttribute("playsinline", "");
     const onPlay = () => {
       setPlaying(true);
@@ -279,7 +421,7 @@ export default function ChristmasExperience() {
     const events = ["click", "touchend", "pointerdown", "keydown"] as const;
     const detach = () => events.forEach((e) => window.removeEventListener(e, retry, true));
     const retry = (event: Event) => {
-      if (event.target instanceof Element && event.target.closest(".xmas__sound")) return;
+      if (event.target instanceof Element && event.target.closest(".xmas__sound, .xmas__cta")) return;
       audio.play().then(
         () => detach(),
         () => {},
@@ -388,9 +530,11 @@ export default function ChristmasExperience() {
       data-phase={phase.name}
       data-tracking={live ? tracking : undefined}
     >
-      <video ref={video} className="xmas__video" playsInline muted autoPlay aria-hidden="true" />
-      <canvas ref={canvas} className="xmas__canvas" aria-hidden="true" />
-      <canvas ref={debugCanvas} className="xmas__canvas" hidden={!debug} aria-hidden="true" />
+      <video ref={video} className="xmas__video" playsInline muted aria-hidden="true" />
+      {liveSession > 0 && (
+        <canvas key={liveSession} ref={canvas} className="xmas__canvas" aria-hidden="true" />
+      )}
+      <canvas ref={debugCanvas} className="xmas__canvas" hidden={!debug || liveSession === 0} aria-hidden="true" />
 
       {flashing && <div className="xmas__flash" aria-hidden="true" />}
 
@@ -402,7 +546,11 @@ export default function ChristmasExperience() {
             <span className="xmas__anchor xmas__anchor--br" />
             <span className="xmas__anchor xmas__anchor--bl" />
           </div>
-          {tracking === "searching" || tracking === "too-close" ? (
+          {!engineReady ? (
+            <p className="xmas__hint xmas__hint--above-shutter" role="status">
+              Loading Christmas magic…
+            </p>
+          ) : tracking === "searching" || tracking === "too-close" ? (
             <p className="xmas__hint xmas__hint--above-shutter" role="status">
               {tracking === "too-close"
                 ? "Move the camera back to cover the whole card"
@@ -420,6 +568,7 @@ export default function ChristmasExperience() {
             className="xmas__shutter"
             aria-label="Capture photo"
             onClick={snapPhoto}
+            disabled={!engineReady}
           >
             <span className="xmas__shutter-inner" />
           </button>
