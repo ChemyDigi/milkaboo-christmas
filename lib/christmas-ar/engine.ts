@@ -9,7 +9,7 @@ import {
 } from "./cardTracker";
 import { createChristmasScene, type ChristmasScene } from "./scene";
 
-export type TrackingState = "searching" | "tracking";
+export type TrackingState = "searching" | "too-close" | "tracking";
 
 export type ArEngineOptions = {
   /** already playing the camera stream */
@@ -69,6 +69,9 @@ export class ArEngine {
   private lastAnchors: CardAnchors | null = null;
   private lastFiducials: TrackedFiducials | null = null;
   private lastSeen = -Infinity;
+  private lastTooClose = -Infinity;
+  private lastCloseCheck = -Infinity;
+  private tooCloseStreak = 0;
   private lastMode: "tracked" | "detected" | "imagined" | "none" = "none";
   private lastReproj = 0;
   private placed = false;
@@ -309,7 +312,8 @@ export class ArEngine {
     }
     this.anchor.visible = this.presence > 0;
 
-    const state: TrackingState = seen ? "tracking" : "searching";
+    const tooClose = !seen && now - this.lastTooClose < 650;
+    const state: TrackingState = seen ? "tracking" : tooClose ? "too-close" : "searching";
     if (state !== this.state) {
       this.state = state;
       this.options.onTracking(state);
@@ -433,8 +437,21 @@ export class ArEngine {
     if (!found) {
       this.lastMode = "none";
       this.visualLockFresh = false;
+      /* While searching, periodically check if the camera is hovering too close over the QR code */
+      if (now - this.lastSeen >= AR.holdAfterLoss * 1000 && now - this.lastCloseCheck >= 140) {
+        this.lastCloseCheck = now;
+        if (this.detector.isTooClose()) {
+          this.tooCloseStreak++;
+          if (this.tooCloseStreak >= 2) this.lastTooClose = now;
+        } else {
+          this.tooCloseStreak = 0;
+        }
+      }
       return;
     }
+
+    this.tooCloseStreak = 0;
+    this.lastTooClose = -Infinity;
 
     const { pose, light } = found;
     this.lastCorners = found.corners;

@@ -324,6 +324,285 @@ export class CardDetector {
     return result;
   }
 
+  /**
+   * Checks (only when detect() returned null) whether the camera is pointed too close to the
+   * card's QR code so that the outer corner L-brackets fall outside the camera frame.
+   * Uses the already-computed grayscale + integral image (~0.8 ms), tolerates close-up dim
+   * lighting and vertical motion blur, and enforces the exact 25x25 QR finder-spacing geometry
+   * so non-card backgrounds never trigger a false "move back" hint.
+   */
+  isTooClose(): boolean {
+    const { w, h } = this;
+    if (w < 64 || h < 64) return false;
+    const clusters = this.scanCloseUpQrFinders()
+      .filter((c) => c.hits >= 2)
+      .slice(0, 14);
+    if (clusters.length < 3) return false;
+
+    const qrF = CARD_DESIGN.qr.finders;
+
+    /* Three QR finder squares visible -> project all 4 card brackets into the frame */
+    {
+      const n = Math.min(10, clusters.length);
+      for (let i = 0; i < n; i++) {
+        for (let j = i + 1; j < n; j++) {
+          for (let k = j + 1; k < n; k++) {
+            const pts = [clusters[i], clusters[j], clusters[k]];
+            const mods = pts.map((p) => p.modX);
+            const minM = Math.min(mods[0], mods[1], mods[2]);
+            const maxM = Math.max(mods[0], mods[1], mods[2]);
+            if (minM < 1.8 || maxM > minM * 2.2) continue;
+            const avgMod = (mods[0] + mods[1] + mods[2]) / 3;
+
+            const d01 = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+            const d12 = Math.hypot(pts[1].x - pts[2].x, pts[1].y - pts[2].y);
+            const d20 = Math.hypot(pts[2].x - pts[0].x, pts[2].y - pts[0].y);
+            const maxD = Math.max(d01, d12, d20);
+            const minD = Math.min(d01, d12, d20);
+            if (minD < 20 || maxD > minD * 2.6) continue;
+
+            /* Vertex opposite the hypotenuse is the TL finder */
+            const tlIdx = d12 >= d01 && d12 >= d20 ? 0 : d20 >= d01 && d20 >= d12 ? 1 : 2;
+            const tl = pts[tlIdx];
+            const o1 = pts[(tlIdx + 1) % 3];
+            const o2 = pts[(tlIdx + 2) % 3];
+            const crossZ = (o1.x - tl.x) * (o2.y - tl.y) - (o1.y - tl.y) * (o2.x - tl.x);
+            if (Math.abs(crossZ) < 120) continue;
+            const tr = crossZ > 0 ? o1 : o2;
+            const bl = crossZ > 0 ? o2 : o1;
+
+            const l1 = Math.hypot(tr.x - tl.x, tr.y - tl.y);
+            const l2 = Math.hypot(bl.x - tl.x, bl.y - tl.y);
+            if (l1 / l2 < 0.48 || l1 / l2 > 2.1) continue;
+            const cosA = ((tr.x - tl.x) * (bl.x - tl.x) + (tr.y - tl.y) * (bl.y - tl.y)) / (l1 * l2);
+            if (Math.abs(cosA) > 0.6) continue;
+
+            /* Version-2 (25x25) QR invariant: finder centers sit 18 modules apart */
+            const m1 = l1 / avgMod;
+            const m2 = l2 / avgMod;
+            if (m1 < 12 || m1 > 25 || m2 < 12 || m2 > 25) continue;
+
+            const brEst: Point = { x: tr.x + bl.x - tl.x, y: tr.y + bl.y - tl.y };
+            const Hqr = fitHomographyFromCorrespondences([
+              { u: qrF.tl.u, v: qrF.tl.v, x: tl.x, y: tl.y, weight: 1 },
+              { u: qrF.tr.u, v: qrF.tr.v, x: tr.x, y: tr.y, weight: 1 },
+              { u: qrF.bl.u, v: qrF.bl.v, x: bl.x, y: bl.y, weight: 1 },
+              { u: qrF.brNonFinder.u, v: qrF.brNonFinder.v, x: brEst.x, y: brEst.y, weight: 1 },
+            ]);
+            if (!Hqr) continue;
+
+            /* Verify monochrome black-ink QR finders + dense bimodal QR interior + bright quiet zone */
+            if (!this.verifyCloseUpQr(Hqr, [tl, tr, bl])) continue;
+
+            const bPts = CARD_DESIGN.brackets.map((b) => applyHomography(Hqr, b.u, b.v));
+            const margin = 4;
+            const anyOffscreen = bPts.some(
+              (p) => p.x < margin || p.x > w - margin || p.y < margin || p.y > h - margin,
+            );
+            const topW = Math.hypot(bPts[1].x - bPts[0].x, bPts[1].y - bPts[0].y);
+            const botW = Math.hypot(bPts[2].x - bPts[3].x, bPts[2].y - bPts[3].y);
+            const leftH = Math.hypot(bPts[3].x - bPts[0].x, bPts[3].y - bPts[0].y);
+            const rightH = Math.hypot(bPts[2].x - bPts[1].x, bPts[2].y - bPts[1].y);
+            if (anyOffscreen || Math.max(topW, botW) > w * 0.88 || Math.max(leftH, rightH) > h * 0.88) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+
+    return false;
+  }
+
+  /** Confirms a 3-finder candidate is truly a black-on-white QR code (blocks colored logos/text). */
+  private verifyCloseUpQr(Hqr: number[], finders: [Point, Point, Point]): boolean {
+    const { w, h, gray, rgba } = this;
+
+    /* 1. All 3 finder centers must be neutral dark ink (not vivid colored text/graphics) */
+    for (const f of finders) {
+      const ix = Math.max(0, Math.min(w - 1, Math.round(f.x)));
+      const iy = Math.max(0, Math.min(h - 1, Math.round(f.y)));
+      const o = (iy * w + ix) * 4;
+      const r = rgba[o], g = rgba[o + 1], b = rgba[o + 2];
+      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+      if (chroma > 42) return false;
+    }
+
+    /* 2. Bimodal black/white module density inside the QR bounding box */
+    const { qr } = CARD_DESIGN;
+    const qw = qr.u1 - qr.u0;
+    const qh = qr.v1 - qr.v0;
+    let sum = 0, sum2 = 0, cnt = 0, minL = 255, maxL = 0;
+    const samples: number[] = [];
+    for (let gy = 0; gy < 7; gy++) {
+      const v = qr.v0 + qh * (0.08 + (0.84 * gy) / 6);
+      for (let gx = 0; gx < 7; gx++) {
+        const u = qr.u0 + qw * (0.08 + (0.84 * gx) / 6);
+        const p = applyHomography(Hqr, u, v);
+        const ix = Math.round(p.x), iy = Math.round(p.y);
+        if (ix < 1 || ix >= w - 1 || iy < 1 || iy >= h - 1) continue;
+        const lum = gray[iy * w + ix];
+        samples.push(lum);
+        sum += lum;
+        sum2 += lum * lum;
+        if (lum < minL) minL = lum;
+        if (lum > maxL) maxL = lum;
+        cnt++;
+      }
+    }
+    if (cnt < 25) return false;
+    const mean = sum / cnt;
+    const std = Math.sqrt(Math.max(0, sum2 / cnt - mean * mean));
+    if (std < 18 || maxL - minL < 40) return false;
+
+    const mid = (minL + maxL) * 0.5;
+    let dark = 0;
+    for (let i = 0; i < samples.length; i++) {
+      if (samples[i] < mid) dark++;
+    }
+    const darkFrac = dark / samples.length;
+    if (darkFrac < 0.22 || darkFrac > 0.78) return false;
+
+    /* 3. Clean bright quiet zone surrounding the QR code */
+    const qPts: [number, number][] = [
+      [qr.u0 - qw * 0.14, qr.v0 + qh * 0.2],
+      [qr.u0 - qw * 0.14, qr.v0 + qh * 0.5],
+      [qr.u0 - qw * 0.14, qr.v0 + qh * 0.8],
+      [qr.u1 + qw * 0.14, qr.v0 + qh * 0.2],
+      [qr.u1 + qw * 0.14, qr.v0 + qh * 0.5],
+      [qr.u1 + qw * 0.14, qr.v0 + qh * 0.8],
+      [qr.u0 + qw * 0.2, qr.v0 - qh * 0.14],
+      [qr.u0 + qw * 0.5, qr.v0 - qh * 0.14],
+      [qr.u0 + qw * 0.8, qr.v0 - qh * 0.14],
+      [qr.u0 + qw * 0.2, qr.v1 + qh * 0.12],
+      [qr.u0 + qw * 0.5, qr.v1 + qh * 0.12],
+      [qr.u0 + qw * 0.8, qr.v1 + qh * 0.12],
+    ];
+    let qSum = 0, qCnt = 0;
+    for (const [qu, qv] of qPts) {
+      const p = applyHomography(Hqr, qu, qv);
+      const ix = Math.round(p.x), iy = Math.round(p.y);
+      if (ix < 1 || ix >= w - 1 || iy < 1 || iy >= h - 1) continue;
+      qSum += gray[iy * w + ix];
+      qCnt++;
+    }
+    if (qCnt >= 4 && qSum / qCnt < mean + 10) return false;
+
+    return true;
+  }
+
+  /**
+   * Motion-blur-tolerant QR 1:1:3:1:1 finder scanner for close-up distance hints.
+   * Uses the razor-sharp horizontal finder ring contrast to set a center-adaptive vertical
+   * threshold so dim lighting or vertical hand motion blur never blinds the top QR finders.
+   */
+  private scanCloseUpQrFinders(): FinderHit[] {
+    const { w, h, gray } = this;
+    const clusters: FinderHit[] = [];
+    const meanRadius = Math.max(18, Math.round(Math.min(w, h) * 0.055));
+
+    const addHit = (cx: number, cy: number, modX: number, modY: number) => {
+      const mergeR = Math.max(6, modX * 2.8);
+      for (const c of clusters) {
+        if (Math.hypot(c.x - cx, c.y - cy) <= mergeR) {
+          const nw = c.hits + 1;
+          c.x = (c.x * c.hits + cx) / nw;
+          c.y = (c.y * c.hits + cy) / nw;
+          c.modX = (c.modX * c.hits + modX) / nw;
+          c.modY = (c.modY * c.hits + modY) / nw;
+          c.hits = nw;
+          return;
+        }
+      }
+      clusters.push({ x: cx, y: cy, modX, modY, hits: 1 });
+    };
+
+    const isDark = (x: number, y: number): boolean => {
+      const l = gray[y * w + x];
+      const m = this.localMean(x, y, meanRadius);
+      return l < m - 4;
+    };
+
+    const checkRatio = (s0: number, s1: number, s2: number, s3: number, s4: number): number => {
+      const tot = s0 + s1 + s2 + s3 + s4;
+      if (tot < 12 || s2 < 3) return 0;
+      const u = tot / 7;
+      if (s2 < u * 1.75 || s2 > u * 4.35) return 0;
+      const lo = u * 0.4;
+      const hi = u * 1.85;
+      if (s0 < lo || s0 > hi || s1 < lo || s1 > hi || s3 < lo || s3 > hi || s4 < lo || s4 > hi) return 0;
+      return u;
+    };
+
+    const stepY = h > 420 ? 2 : 1;
+    for (let y = 6; y < h - 6; y += stepY) {
+      const rowOff = y * w;
+      let s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0;
+      let state = 0;
+
+      for (let x = 4; x < w - 4; x++) {
+        const dark = isDark(x, y);
+        if (dark) {
+          if ((state & 1) === 1) state++;
+          if (state === 0) s0++;
+          else if (state === 2) s2++;
+          else if (state === 4) s4++;
+        } else {
+          if ((state & 1) === 0) {
+            if (state === 4) {
+              const modX = checkRatio(s0, s1, s2, s3, s4);
+              if (modX >= 1.8) {
+                const cx = x - s4 - s3 - s2 * 0.5;
+                const ix = Math.round(cx);
+                const xW1 = Math.max(1, Math.min(w - 2, Math.round(cx - s2 * 0.5 - s1 * 0.5)));
+                const xW3 = Math.max(1, Math.min(w - 2, Math.round(cx + s2 * 0.5 + s3 * 0.5)));
+                const xB0 = Math.max(1, Math.min(w - 2, Math.round(cx - s2 * 0.5 - s1 - s0 * 0.5)));
+                const xB4 = Math.max(1, Math.min(w - 2, Math.round(cx + s2 * 0.5 + s3 + s4 * 0.5)));
+                const centerL = gray[rowOff + ix];
+                const ringL = Math.min(gray[rowOff + xW1], gray[rowOff + xW3]);
+                const outerL = Math.max(gray[rowOff + xB0], gray[rowOff + xB4]);
+
+                /* Require real black-vs-white finder contrast horizontally */
+                if (ringL - centerL >= 26 && ringL - outerL >= 18) {
+                  /* Verify bounded vertical center square using midpoint between center & white ring */
+                  const vThresh = centerL + (ringL - centerL) * 0.52;
+                  const maxHalf = Math.max(8, Math.round(modX * 3.2));
+                  let up = 0;
+                  while (y - up >= 2 && gray[(y - up) * w + ix] < vThresh && up < maxHalf) up++;
+                  let dn = 0;
+                  while (y + dn < h - 2 && gray[(y + dn) * w + ix] < vThresh && dn < maxHalf) dn++;
+                  const b2v = up + dn - 1;
+                  if (up < maxHalf && dn < maxHalf && b2v >= Math.max(2, modX * 0.85) && b2v <= modX * 4.8) {
+                    const cy = y + (dn - up) * 0.5;
+                    /* Confirm brighter pixels immediately above & below the dark center square */
+                    const yAbove = Math.max(1, Math.round(y - up - Math.max(1, modX * 0.45)));
+                    const yBelow = Math.min(h - 2, Math.round(y + dn + Math.max(1, modX * 0.45)));
+                    const ringV = Math.min(gray[yAbove * w + ix], gray[yBelow * w + ix]);
+                    if (ringV - centerL >= 18) {
+                      addHit(cx, cy, modX, b2v / 3);
+                    }
+                  }
+                }
+              }
+              s0 = s2; s1 = s3; s2 = s4; s3 = 1; s4 = 0;
+              state = 3;
+            } else {
+              state++;
+              if (state === 1) s1 = 1;
+              else if (state === 3) s3 = 1;
+            }
+          } else {
+            if (state === 1) s1++;
+            else s3++;
+          }
+        }
+      }
+    }
+
+    clusters.sort((a, b) => b.hits - a.hits);
+    return clusters;
+  }
+
   /* ==========================================================================
    * Stage 1: the four printed brackets
    * ========================================================================== */

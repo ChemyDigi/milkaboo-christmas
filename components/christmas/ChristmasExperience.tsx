@@ -69,6 +69,7 @@ export default function ChristmasExperience() {
   const [captured, setCaptured] = useState<{ url: string; blob: Blob } | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
   const [fbGuide, setFbGuide] = useState<"closed" | "android" | "ios">("closed");
+  const [scrolled, setScrolled] = useState(false);
   /* how many times the card has been found since the camera opened: the greeting is for the first */
   const [finds, setFinds] = useState(0);
 
@@ -76,6 +77,7 @@ export default function ChristmasExperience() {
   const canvas = useRef<HTMLCanvasElement>(null);
   const previewCanvas = useRef<HTMLCanvasElement>(null);
   const debugCanvas = useRef<HTMLCanvasElement>(null);
+  const groundRef = useRef<HTMLDivElement>(null);
   const engine = useRef<ArEngine | null>(null);
   const capturedUrl = useRef<string | null>(null);
   /* bumps on every start and stop, so a start that finishes late can tell it has been overtaken */
@@ -307,6 +309,15 @@ export default function ChristmasExperience() {
     }
   }, [muted, playing]);
 
+  const scrollToSteps = useCallback(() => {
+    groundRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, []);
+
+  const handlePanelScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    const past = e.currentTarget.scrollTop > 36;
+    setScrolled((prev) => (prev === past ? prev : past));
+  }, []);
+
   const musicToggle = greeting ? (
     <MusicToggle
       muted={muted || !playing}
@@ -334,7 +345,7 @@ export default function ChristmasExperience() {
     return (
       <div className="xmas">
         {musicToggle}
-        <div className="xmas__panel">
+        <div className="xmas__panel" onScroll={handlePanelScroll}>
           <div className="xmas__card">
             <div className="xmas__sky">
               <BrandMark />
@@ -342,7 +353,7 @@ export default function ChristmasExperience() {
               <Scene />
             </div>
             <Dunes />
-            <div className="xmas__ground">
+            <div ref={groundRef} className="xmas__ground">
               <MagicHeading />
               <Steps />
               <div className="xmas__action">
@@ -360,6 +371,7 @@ export default function ChristmasExperience() {
             </div>
           </div>
         </div>
+        <ScrollDownButton hidden={scrolled} onClick={scrollToSteps} />
       </div>
     );
   }
@@ -390,9 +402,11 @@ export default function ChristmasExperience() {
             <span className="xmas__anchor xmas__anchor--br" />
             <span className="xmas__anchor xmas__anchor--bl" />
           </div>
-          {tracking === "searching" ? (
+          {tracking === "searching" || tracking === "too-close" ? (
             <p className="xmas__hint xmas__hint--above-shutter" role="status">
-              Point at the QR side of {AR.markerName}
+              {tracking === "too-close"
+                ? "Move the camera back to cover the whole card"
+                : `Point at the QR side of ${AR.markerName}`}
             </p>
           ) : (
             finds === 1 && (
@@ -501,7 +515,7 @@ export default function ChristmasExperience() {
 
       {!live && musicToggle}
       {!live && (
-        <div className="xmas__panel">
+        <div className="xmas__panel" onScroll={handlePanelScroll}>
           <div className="xmas__card">
             <div className="xmas__sky">
               <BrandMark />
@@ -516,7 +530,7 @@ export default function ChristmasExperience() {
               <Scene />
             </div>
             <Dunes />
-            <div className="xmas__ground">
+            <div ref={groundRef} className="xmas__ground">
               {phase.name === "error" ? (
                 <div className="xmas__action">
                   <CameraButton phase={phase.name} onClick={start} />
@@ -537,6 +551,7 @@ export default function ChristmasExperience() {
           </div>
         </div>
       )}
+      {!live && phase.name !== "error" && <ScrollDownButton hidden={scrolled} onClick={scrollToSteps} />}
     </div>
   );
 }
@@ -666,6 +681,23 @@ function Steps() {
         <li key={step}>{step}</li>
       ))}
     </ol>
+  );
+}
+
+function ScrollDownButton({ hidden, onClick }: { hidden: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      className={hidden ? "xmas__scroll-cue xmas__scroll-cue--hidden" : "xmas__scroll-cue"}
+      aria-hidden={hidden}
+      tabIndex={hidden ? -1 : 0}
+      onClick={onClick}
+    >
+      <span>Scroll down</span>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="m6 9 6 6 6-6" />
+      </svg>
+    </button>
   );
 }
 
