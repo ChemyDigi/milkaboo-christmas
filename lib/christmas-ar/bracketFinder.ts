@@ -5,29 +5,35 @@
  *
  * The method is "guess, then check against the print":
  *
- *  A guess at where the card lies comes from one of three places:
+ *  A guess at where the card lies comes from one of four places:
  *   - where it was in the previous frame;
  *   - four L-shaped marks that point at each other in a ring. Each bracket's arms lie along the
  *     sides of one rectangle, so from any viewpoint an arm of one bracket aims straight at the next
  *     bracket (straight lines stay straight in a photograph). Nothing else around does that;
  *   - two such marks at the ends of one side. Seen from low down the two far brackets shrink to
  *     little hooks that no longer read as L shapes, but the near pair still does. Their free arms
- *     show which way the other two sides run; how far is tried at a range of distances, and the
- *     one that puts the QR block where the print has it is kept.
+ *     show which way the other two sides run; the far brackets are the small dark marks out along
+ *     them (or, failing that, a range of distances is tried);
+ *   - one such mark alone, with three small dark marks where its arms say the others must be.
  *
  *  Every guess is then checked the same way:
  *   1. each bracket is looked for near where the guess puts it, by sliding its expected outline
- *      over the thin-stroke map and keeping the best fit. A bracket too faint for that map (the
- *      far ones, from low down, in a phone's soft video picture) is looked for again as a pale
- *      bar in the grey picture itself. At least two must be sharp. One may be missing altogether
- *      (lost in the fold's shadow, or under a thumb): it is then placed where a flat card through
- *      the other three must have it;
+ *      over the grey picture: along the centre line of each arm it must be darker than the paper
+ *      on both sides and stop at both ends. That reads a sharp black bracket and a far one blurred
+ *      to a pale bar alike, and the fat pieces of the border do not pass. At least two must show
+ *      both arms. One may be missing altogether (lost in the fold's shadow, or under a thumb): it
+ *      is then placed where a flat card through the other three must have it;
  *   2. the inside must match the print: the QR block in its place, clean paper beside and above
  *      it, the caption under it. This is also what tells the fold side from the reader's side;
  *   3. the whole thing must be a flat rectangle of the card's proportions as seen through a phone
  *      lens;
  *   4. the sides of the bracket rectangle are measured to a fraction of a pixel from the grey
  *      picture, through the dark centre of both arms on each side.
+ *
+ * Everything is measured against the white of the paper right there, never in fixed grey levels,
+ * and nothing outside the scene half is used: the table, the background and the light can be
+ * anything. The card's grey stripes (0.85 to 0.9 of the white) are told from its black print by
+ * how much darker than the paper each is.
  *
  * Pure arithmetic on pixel buffers: no DOM, no three.js.
  */
@@ -56,7 +62,7 @@ export type BracketCard = {
   /** How many of the eight bracket arms were found in place (two for each bracket seen). */
   arms: number;
   /** Where the guess came from. */
-  source: "previous" | "ring" | "pair";
+  source: "previous" | "ring" | "pair" | "seed";
 };
 
 /**
@@ -84,23 +90,34 @@ type LShape = {
 };
 
 type Quad = [FinderPoint, FinderPoint, FinderPoint, FinderPoint];
-type Located = { p: FinderPoint; found: boolean };
+/** `sure`: both arms of the bracket were read in the grey picture, which nothing else on the card passes for. */
+type Located = { p: FinderPoint; found: boolean; sure?: boolean };
 
 const BLOCK = 8;
-/** A pixel is ink when it is darker than this share of the brightest paper nearby. */
-const INK_RATIO = 0.84;
+/**
+ * A pixel is ink (the black of the brackets, the QR block, the caption, the border's colours) when
+ * it is darker than this share of the brightest paper nearby. The card's grey stripes are about
+ * 0.85 to 0.9 of the white between them and must stay clear of both levels below.
+ */
+const INK_RATIO = 0.66;
+/**
+ * ...and a "mark" when it is darker than this: in a soft picture the QR block and the caption blur
+ * to a mid grey that is no longer ink, but is still plainly darker than any stripe.
+ */
+const MARK_RATIO = 0.77;
 /** ...and that paper is at least this bright: keeps dark tables and shadows from being "paper". */
-const MIN_PAPER = 70;
-/** Bare paper is within this share of the brightest paper nearby (woven cloth and wood grain are not). */
-const FLAT_RATIO = 0.9;
-/** A stroke pixel counts only with this share of bare paper in the square of this half-size around it. */
+const MIN_PAPER = 45;
+/** Paper, white or grey-striped, is within this share of the brightest paper nearby (print, and most cloth and wood grain, are not). */
+const FLAT_RATIO = 0.78;
 /**
  * How much darker than the paper on both sides a stroke pixel must be: a share of the paper's
- * brightness, and at least this many grey levels. The card's own pale stripes are about 3 to 4%
- * darker than the paper between them, and must stay well under this with sensor noise on top.
+ * brightness, and at least this many grey levels. The card's own grey stripes are 10 to 15%
+ * darker than the white between them (and narrow enough, far off, to look like strokes): they
+ * must stay under this with sensor noise on top. The brackets are black.
  */
-const STROKE_STEP = 0.085;
+const STROKE_STEP = 0.22;
 const STROKE_MIN_STEP = 10;
+/** A stroke pixel counts only with this share of paper in the square of this half-size around it. */
 const PAPER_RAD = 7;
 const PAPER_SHARE = 0.3;
 const PAPER_SHARE_DARK = 0.14;
@@ -108,6 +125,15 @@ const DARK_RATIO = 0.62;
 const MAX_SHAPES = 260;
 const MAX_RINGS = 200;
 const MAX_PAIRS = 12;
+const MAX_MARKS = 500;
+/** Marks tried as the far bracket on each side of a pair (the best lined-up ones). */
+const PAIR_MARKS = 5;
+/** A bracket read as an L can seed a search by itself when its arms are at least this long, in pixels... */
+const SEED_MIN_ARM = 5;
+const MAX_SEEDS = 8;
+/** ...and its neighbours are looked for between this many and this many of its arm-lengths away (in print: 11 and 17). */
+const SEED_NEAR = 4.5;
+const SEED_FAR = 27;
 /** Lengths tried for the unseen sides when only one side's two brackets were read (see checkPair). */
 const PAIR_MIN = 0.3;
 const PAIR_GROWTH = 1.1;
@@ -130,19 +156,20 @@ const BRACKET_RECT_ASPECT =
   (((D.brackets[2].v + D.brackets[3].v - D.brackets[0].v - D.brackets[1].v) / 2) * D.aspect) /
   ((D.brackets[1].u + D.brackets[2].u - D.brackets[0].u - D.brackets[3].u) / 2);
 const UNIT_SQUARE: [number, number][] = [[0, 0], [1, 0], [1, 1], [0, 1]];
-/** Places the outline fits that lie within this many pixels of the innermost are taken as one bracket. */
-const SAME_BRACKET_PX = 4.5;
-/** Ink allowed on the lines scanned across the paper inside a bracket's corner (see locateOne). */
-const MAX_INSIDE_INK = 2;
 /** How much darker than clean paper (as a share of its brightness) the caption band must be when no letter reads as ink. */
 const TEXT_SHADE = 0.02;
 /** A faint bracket's bar must be darker than the paper beside it by this share of the paper's brightness (and at least FAINT_MIN_STEP grey levels). */
-const FAINT_STEP = 0.035;
-const FAINT_MIN_STEP = 4;
-/** An arm shorter than this many pixels is too small to look for as a faint bar. */
-const FAINT_MIN_ARM = 4;
-/** A second place that fits a faint bracket this well, compared with the best, makes the reading ambiguous. */
-const FAINT_RIVAL = 0.7;
+const FAINT_STEP = 0.07;
+const FAINT_MIN_STEP = 6;
+/** The paper on the darker side of a stroke is at least this share as much lighter than the stroke as on the other side. */
+const FLANK_BALANCE = 0.45;
+/** An arm shorter than this many pixels is too small to look for at all; one at least SURE_ARM long is read with confidence. */
+const FAINT_MIN_ARM = 2.5;
+const SURE_ARM = 4;
+/** Places that fit a bracket at least this well, compared with the best, are taken to be as good: the innermost of them wins. */
+const FAINT_RIVAL = 0.4;
+/** Darker than this share of the stripes, just inside what was taken for a bracket's corner, is ink that should not be there. */
+const INSIDE_DARK = 0.8;
 /** A bracket nearer than this to the edge of the picture is not read. */
 const EDGE_MARGIN = 6;
 
@@ -153,7 +180,6 @@ export class BracketFinder {
   private focal = 500;
   private ink = new Uint8Array(0);
   private thin = new Uint8Array(0);
-  private thinWide = new Uint8Array(0);
   private paperSum = new Int32Array(0);
   private seenPx = new Uint8Array(0);
   private white = new Uint8Array(0);
@@ -169,8 +195,10 @@ export class BracketFinder {
   private stack = new Int32Array(0);
   private comp = new Int32Array(0);
   private moments = new Float64Array(CUT_BINS * 6);
-  private fits = new Float32Array(3 * 4096);
   private faintFits = new Float32Array(129 * 129);
+  private insides = new Float32Array(32);
+  /** Every small dark mark of the last full search: middle of its box, and the box's longer side. */
+  private marks: { x: number; y: number; size: number }[] = [];
   /** Set by the tracker: lets the finder place a bracket it cannot see from the three it can. */
   complete: CardCompleter | null = null;
   /** The card as last reported, while it is being followed, and how far each bracket had moved. */
@@ -186,7 +214,6 @@ export class BracketFinder {
     const n = w * h;
     this.ink = new Uint8Array(n);
     this.thin = new Uint8Array(n);
-    this.thinWide = new Uint8Array(n);
     this.paperSum = new Int32Array((w + 1) * (h + 1));
     this.seenPx = new Uint8Array(n);
     this.white = new Uint8Array(n);
@@ -202,7 +229,7 @@ export class BracketFinder {
   inkAt(x: number, y: number, thinMap = false): boolean {
     const ix = Math.round(x), iy = Math.round(y);
     if (ix < this.rx0 || iy < this.ry0 || ix >= this.rx1 || iy >= this.ry1) return false;
-    return (thinMap ? this.thin : this.ink)[iy * this.w + ix] === 1;
+    return thinMap ? this.thin[iy * this.w + ix] === 1 : this.ink[iy * this.w + ix] === 2;
   }
 
   /**
@@ -245,14 +272,14 @@ export class BracketFinder {
       }
       const pad = reach + 3 * BLOCK;
       if (x1 - x0 < w * 3 && y1 - y0 < h * 3) {
-        this.buildMaps(Math.max(0, x0 - pad), Math.max(0, y0 - pad), Math.min(w, x1 + pad), Math.min(h, y1 + pad));
+        this.buildMaps(Math.max(0, x0 - pad), Math.max(0, y0 - pad), Math.min(w, x1 + pad), Math.min(h, y1 + pad), false);
         const kept = this.follow(guess, reach);
         if (kept) return this.remember(this.refine(kept));
       }
     }
     this.last = null;
     this.lastMove = null;
-    this.buildMaps(0, 0, w, h);
+    this.buildMaps(0, 0, w, h, true);
 
     /* 2. a ring of four brackets */
     let best: BracketCard | null = null;
@@ -261,16 +288,74 @@ export class BracketFinder {
     const { rings, pairs } = this.findRings(shapes);
     for (const ring of rings) {
       const card = this.checkAllWaysUp(ring);
-      if (card && (!best || rank(card) > rank(best))) best = card;
+      if (card && better(card, best)) best = card;
     }
     if (best) return this.remember(this.refine(best));
 
     /* 3. two brackets at the ends of one side */
     for (const [i, a, j, b] of pairs) {
       const card = this.checkPair(shapes[i], a, shapes[j], b);
-      if (card && (!best || rank(card) > rank(best))) best = card;
+      if (card && better(card, best)) best = card;
+    }
+    if (best) return this.remember(this.refine(best));
+
+    /* 4. one bracket read as an L (the nearest is always the clearest), the other three as plain
+       dark marks: from low down, in a soft picture, they are too small to show their shape */
+    const seeds = shapes
+      .filter((sh) => sh.la >= SEED_MIN_ARM && sh.lb >= SEED_MIN_ARM)
+      .sort((p, q) => q.la + q.lb - (p.la + p.lb))
+      .slice(0, MAX_SEEDS);
+    for (const seed of seeds) {
+      const card = this.checkSeed(seed);
+      if (card && better(card, best)) best = card;
     }
     return best ? this.remember(this.refine(best)) : null;
+  }
+
+  /**
+   * One bracket is known, corner and both arms. The brackets next to it lie out along its two
+   * arms, some eleven to seventeen arm-lengths away, and the fourth across the card from it:
+   * every way of picking three dark marks in those places is tried, and the one whose print
+   * (the QR block where it belongs, clean paper beside it) looks best is checked in full.
+   */
+  private checkSeed(seed: LShape): BracketCard | null {
+    let { ax, ay, la, bx, by, lb } = seed;
+    /* walk round the card clockwise on screen: corner, along the first arm, across, back along the second */
+    if (ax * by - ay * bx < 0) [ax, ay, la, bx, by, lb] = [bx, by, lb, ax, ay, la];
+    const corner = { x: seed.cx, y: seed.cy };
+    const firsts = this.marksAlong(corner.x, corner.y, ax, ay, la * SEED_NEAR, la * SEED_FAR);
+    const seconds = this.marksAlong(corner.x, corner.y, bx, by, lb * SEED_NEAR, lb * SEED_FAR);
+    if (!firsts.length || !seconds.length) return null;
+    let bestH: number[] | null = null, bestGuess = 0.12, bestReach = 0;
+    for (const m1 of firsts) {
+      for (const m2 of seconds) {
+        if (m1 === m2) continue;
+        /* across the card: near where a parallelogram would close, give or take the perspective */
+        const gx = m1.x + m2.x - corner.x, gy = m1.y + m2.y - corner.y;
+        const span = Math.max(Math.hypot(m1.x - corner.x, m1.y - corner.y), Math.hypot(m2.x - corner.x, m2.y - corner.y));
+        const across = this.marks
+          .filter((m) => m !== m1 && m !== m2 && Math.hypot(m.x - gx, m.y - gy) < span * 0.5)
+          .sort((p, q) => Math.hypot(p.x - gx, p.y - gy) - Math.hypot(q.x - gx, q.y - gy))
+          .slice(0, PAIR_MARKS);
+        for (const m3 of across) {
+          const quad: Quad = [corner, { x: m1.x, y: m1.y }, { x: m3.x, y: m3.y }, { x: m2.x, y: m2.y }];
+          if (!isConvexQuad(quad)) continue;
+          for (let k = 0; k < 4; k++) {
+            const uv: [number, number][] = [BRACKET_UV[k], BRACKET_UV[(k + 1) & 3], BRACKET_UV[(k + 2) & 3], BRACKET_UV[(k + 3) & 3]];
+            const H = homographyFrom4(uv, quad);
+            if (!H || !this.plausibleRectangle(H)) continue;
+            const guess = this.quickInside(H);
+            if (guess > bestGuess) {
+              bestGuess = guess;
+              bestH = H;
+              bestReach = Math.max(m1.size, m2.size, m3.size) * 0.7 + 3;
+            }
+          }
+        }
+      }
+    }
+    if (!bestH) return null;
+    return this.check(bestH, Math.max(6, Math.min(PAIR_REACH * Math.max(this.w, this.h), bestReach)), "seed");
   }
 
   private remember(card: BracketCard): BracketCard {
@@ -291,7 +376,6 @@ export class BracketFinder {
   private follow(previous: number[], reach: number): BracketCard | null {
     const last = this.last;
     const located = this.locateBrackets(previous, reach);
-    this.locateFaintOnes(located, previous, reach);
     let count = located.filter((l) => l.found).length;
     if (count < 3) return null;
     const before = last ? last.vertices : BRACKET_UV.map(([u, v]) => applyH(previous, u, v));
@@ -327,8 +411,7 @@ export class BracketFinder {
       if (!move) return null;
       const want = applyAffine(move, before[missing]);
       /* look once more, just there */
-      let again = this.locateOne(missing, previous, want, 3.5);
-      if (!again.found) again = this.locateFaint(missing, previous, want, 3.5);
+      const again = this.locateBracket(missing, previous, want, 3.5);
       located[missing] = again.found ? again : { p: want, found: false };
       if (again.found) count = 4;
     }
@@ -398,6 +481,8 @@ export class BracketFinder {
       [fax, fay, fla, fbx, fby, flb] = [fbx, fby, flb, fax, fay, fla];
     }
     const side = Math.hypot(abx, aby);
+    const nearest = Math.max(8, side * 0.2);
+    const marksA = this.marksAlong(A.cx, A.cy, fax, fay, nearest, side * 5), marksB = this.marksAlong(B.cx, B.cy, fbx, fby, nearest, side * 5);
     let best: BracketCard | null = null;
     let second = 0;
     for (let s = 0; s < 4; s++) {
@@ -407,6 +492,33 @@ export class BracketFinder {
       const perArm = horizontal
         ? Math.abs(BRACKET_UV[3][1] - BRACKET_UV[0][1]) / D.bracketArmV
         : Math.abs(BRACKET_UV[1][0] - BRACKET_UV[0][0]) / D.bracketArmU;
+      /* First the surest guess: the two far brackets are themselves dark marks somewhere along
+         the two free arms, however small. Each such couple of marks gives the whole card. */
+      let markH: number[] | null = null, markGuess = 0.12, markReach = 0;
+      for (const ma of marksA) {
+        for (const mb of marksB) {
+          if (ma === mb) continue;
+          const quad: Quad = [{ x: A.cx, y: A.cy }, { x: B.cx, y: B.cy }, { x: mb.x, y: mb.y }, { x: ma.x, y: ma.y }];
+          if (!isConvexQuad(quad)) continue;
+          const H = homographyFrom4(uv, quad);
+          if (!H || !this.plausibleRectangle(H)) continue;
+          const guess = this.quickInside(H);
+          if (guess > markGuess) { markGuess = guess; markH = H; markReach = Math.max(ma.size, mb.size) * 0.7 + 3; }
+        }
+      }
+      if (markH) {
+        const card = this.check(markH, Math.max(6, Math.min(PAIR_REACH * Math.max(this.w, this.h), markReach)), "pair");
+        if (card) {
+          if (!best || card.score > best.score) {
+            if (best) second = Math.max(second, best.score);
+            best = card;
+          } else {
+            second = Math.max(second, card.score);
+          }
+          continue;
+        }
+      }
+      /* Otherwise the far side is guessed by trying lengths for the two free sides. */
       let bestH: number[] | null = null, bestGuess = 0.12, bestFar = 0;
       for (let ia = 0; ia < PAIR_STEPS; ia++) {
         const da = fla * perArm * PAIR_MIN * Math.pow(PAIR_GROWTH, ia);
@@ -443,6 +555,20 @@ export class BracketFinder {
   }
 
   /** A rough "is the QR block here, alone on clean paper": its ink minus the ink beside and above it. */
+  /** The dark marks lying out along an arm of a bracket (best lined-up first): where the next bracket may be. */
+  private marksAlong(cx: number, cy: number, dx: number, dy: number, near: number, far: number): { x: number; y: number; size: number }[] {
+    const found: { m: { x: number; y: number; size: number }; off: number }[] = [];
+    for (const m of this.marks) {
+      const rx = m.x - cx, ry = m.y - cy;
+      const along = rx * dx + ry * dy;
+      if (along < near || along > far) continue;
+      const off = Math.abs(rx * dy - ry * dx) / along;
+      if (off < 0.12) found.push({ m, off });
+    }
+    found.sort((p, q) => p.off - q.off);
+    return found.slice(0, PAIR_MARKS).map((f) => f.m);
+  }
+
   private quickInside(H: number[]): number {
     const q = D.qr;
     const qw = q.u1 - q.u0, qh = q.v1 - q.v0;
@@ -466,11 +592,11 @@ export class BracketFinder {
     if (loose >= 0 && loose < 0.15) return null;
 
     let located = this.locateBrackets(H0, reach);
-    /* Seen from low down the far two may be too faint for the thin-stroke map: at least two must
-       be sharp, the others may be read as faint bars in the grey picture. One may be missing
+    /* Seen from low down the far two shrink to a bar with a stub: at least two must show both
+       arms, the others may be read from the one arm that is long enough. One may be missing
        altogether (lost in the shadow of the fold, or under a thumb) if the other three and the
        print inside carry the card by themselves. */
-    if (this.locateFaintOnes(located, H0, reach) < 2) return null;
+    if (this.countSure(located) < 2) return null;
     let missing = located.filter((l) => !l.found).length;
     if (missing > 1) return null;
     if (missing === 1) {
@@ -484,7 +610,7 @@ export class BracketFinder {
       if (!H1) return null;
       /* second look with the better estimate and a short reach, to steady the first */
       located = this.locateBrackets(H1, Math.min(reach, 4));
-      if (this.locateFaintOnes(located, H1, Math.min(reach, 4)) < 2) return null;
+      if (this.countSure(located) < 2) return null;
       missing = located.filter((l) => !l.found).length;
       if (missing > 1) return null;
     }
@@ -537,8 +663,7 @@ export class BracketFinder {
     const H = homographyFrom4(BRACKET_UV, placed);
     if (!H) return false;
     const near = Math.max(4, span * 0.03);
-    let seen = this.locateOne(m, H, at, near);
-    if (!seen.found) seen = this.locateFaint(m, H, at, near);
+    const seen = this.locateBracket(m, H, at, near);
     located[m] = seen.found ? seen : { p: at, found: false };
     return true;
   }
@@ -576,7 +701,7 @@ export class BracketFinder {
    * Builds the ink, paper and thin-stroke maps for the block-aligned window (x0..x1, y0..y1) of the
    * frame. While the card is being followed only the part of the picture around it is needed.
    */
-  private buildMaps(x0: number, y0: number, x1: number, y1: number) {
+  private buildMaps(x0: number, y0: number, x1: number, y1: number, strokes: boolean) {
     const { w, h, gray, ink, white, bw, bh, blockMax, blockPaper, paperSum } = this;
     const bx0 = Math.max(0, Math.floor(x0 / BLOCK)), by0 = Math.max(0, Math.floor(y0 / BLOCK));
     const bx1 = Math.min(bw, Math.ceil(x1 / BLOCK)), by1 = Math.min(bh, Math.ceil(y1 / BLOCK));
@@ -638,17 +763,18 @@ export class BracketFinder {
           }
           continue;
         }
-        const inkBelow = m * INK_RATIO, flatFrom = m * FLAT_RATIO;
+        const inkBelow = m * INK_RATIO, markBelow = m * MARK_RATIO, flatFrom = m * FLAT_RATIO;
         for (let x = xa; x < xb; x++) {
           const g = gray[row + x];
           white[row + x] = m;
-          ink[row + x] = g < inkBelow ? 1 : 0;
+          ink[row + x] = g < inkBelow ? 2 : g < markBelow ? 1 : 0;
           if (g >= flatFrom) rowSum++;
           paperSum[cur + x + 1] = paperSum[prev + x + 1] + rowSum;
         }
       }
     }
-    this.buildThin();
+    /* the thin-stroke map is only needed to find brackets from nothing */
+    if (strokes) this.buildThin();
   }
 
   private isPaper(x: number, y: number): boolean {
@@ -676,18 +802,9 @@ export class BracketFinder {
    * bracket separate from the border and the table even when only a sliver of paper lies between.
    */
   private buildThin() {
-    const { w, h, gray, white, thin, thinWide, rx0, ry0, rx1, ry1 } = this;
+    const { w, h, gray, white, thin, rx0, ry0, rx1, ry1 } = this;
     const R1 = 2, R2 = 4;
-    if (rx0 === 0 && ry0 === 0 && rx1 === w && ry1 === h) {
-      thin.fill(0);
-      thinWide.fill(0);
-    } else {
-      /* clear the window and a one-pixel rim, which the fattened map can spill into */
-      for (let y = Math.max(0, ry0 - 1); y < Math.min(h, ry1 + 1); y++) {
-        thin.fill(0, y * w + Math.max(0, rx0 - 1), y * w + Math.min(w, rx1 + 1));
-        thinWide.fill(0, y * w + Math.max(0, rx0 - 1), y * w + Math.min(w, rx1 + 1));
-      }
-    }
+    thin.fill(0);
     for (let y = Math.max(R2, ry0); y < Math.min(h - R2, ry1); y++) {
       const row = y * w;
       for (let x = Math.max(R2, rx0); x < Math.min(w - R2, rx1); x++) {
@@ -711,10 +828,6 @@ export class BracketFinder {
            thumb, or hard against the card's edge, still counts. */
         if (on && this.paperShare(x, y, PAPER_RAD) >= (g < paper * DARK_RATIO ? PAPER_SHARE_DARK : PAPER_SHARE)) {
           thin[i] = 1;
-          /* the same map with every stroke one pixel fatter, for fitting outlines with a little give */
-          thinWide[i] = 1; thinWide[i - 1] = 1; thinWide[i + 1] = 1;
-          thinWide[i - w] = 1; thinWide[i + w] = 1;
-          thinWide[i - w - 1] = 1; thinWide[i - w + 1] = 1; thinWide[i + w - 1] = 1; thinWide[i + w + 1] = 1;
         }
       }
     }
@@ -728,32 +841,31 @@ export class BracketFinder {
    */
   private locateBrackets(H: number[], reach: number): Located[] {
     const out: Located[] = [];
-    for (let b = 0; b < 4; b++) out.push(this.locateOne(b, H, null, reach));
+    for (let b = 0; b < 4; b++) out.push(this.locateBracket(b, H, null, reach));
     return out;
   }
 
-  /** Looks again, as faint bars in the grey picture, for the brackets the thin-stroke map did not show. */
-  private locateFaintOnes(located: Located[], H: number[], reach: number): number {
-    let sharp = 0;
-    for (let b = 0; b < 4; b++) {
-      if (located[b].found) { sharp++; continue; }
-      const faint = this.locateFaint(b, H, null, reach);
-      if (faint.found) located[b] = faint;
-    }
-    return sharp;
+  /** How many brackets were read with both arms. */
+  private countSure(located: Located[]): number {
+    let sure = 0;
+    for (let b = 0; b < 4; b++) if (located[b].found && located[b].sure) sure++;
+    return sure;
   }
 
   /**
-   * Finds a bracket too faint for the thin-stroke map. From low down, in a phone's soft video
-   * picture, the two far brackets are pale bars less than a pixel thick: no single pixel of them
-   * is clearly darker than the paper, but the whole bar, averaged along its length, is. So the
-   * bracket's outline is slid over the grey picture itself, and a place is kept when each arm
-   *  - is darker along its centre line than the paper a couple of pixels to either side, and
+   * Looks for bracket `b` within `reach` of `centre` (or of where the homography puts it); the
+   * homography always supplies the bracket's expected outline. From low down, in a phone's soft
+   * video picture, the two far brackets are pale bars less than a pixel thick: no single pixel
+   * of them is clearly dark, but the whole bar, averaged along its length, is. So the outline is
+   * slid over the grey picture itself, and a place is kept when each arm
+   *  - is darker along its centre line than the paper just clear of it on either side, by about
+   *    as much on each (the fat pieces of the border are dark on one side of any such line), and
    *  - stops: just past both of its ends there is paper again. (That is what tells it from the
    *    fold, a ruled line or the edge of the sheet, which run on.)
-   * The best such place wins, unless a second place some way off fits nearly as well.
+   * Of the places that fit, the one furthest in towards the middle of the card is taken, and it
+   * must have nothing dark just inside its corner.
    */
-  private locateFaint(b: number, H: number[], centre: FinderPoint | null, reach: number): Located {
+  private locateBracket(b: number, H: number[], centre: FinderPoint | null, reach: number): Located {
     const { w, h, gray, white, rx0, ry0, rx1, ry1 } = this;
     const R = Math.ceil(reach);
     const [u, v] = BRACKET_UV[b];
@@ -768,8 +880,8 @@ export class BracketFinder {
        is (clear of the stroke's own width), and how far the other arm's stroke reaches past the corner */
     const strokePerArm = D.bracketStrokeU / D.bracketArmU;
     const arms: { tx: number; ty: number; len: number; off: number; heel: number; n: number }[] = [];
-    if (la >= FAINT_MIN_ARM) arms.push({ tx: ax / la, ty: ay / la, len: la, off: Math.max(2, lb * strokePerArm * 0.5 + 1.6), heel: la * strokePerArm * 0.5, n: Math.max(4, Math.min(12, Math.round(la / 1.2))) });
-    if (lb >= FAINT_MIN_ARM) arms.push({ tx: bx / lb, ty: by / lb, len: lb, off: Math.max(2, la * strokePerArm * 0.5 + 1.6), heel: lb * strokePerArm * 0.5, n: Math.max(4, Math.min(12, Math.round(lb / 1.2))) });
+    if (la >= FAINT_MIN_ARM) arms.push({ tx: ax / la, ty: ay / la, len: la, off: Math.max(2, lb * strokePerArm * 0.5 + 1.6), heel: la * strokePerArm * 0.5, n: Math.max(3, Math.min(12, Math.round(la / 1.2))) });
+    if (lb >= FAINT_MIN_ARM) arms.push({ tx: bx / lb, ty: by / lb, len: lb, off: Math.max(2, la * strokePerArm * 0.5 + 1.6), heel: lb * strokePerArm * 0.5, n: Math.max(3, Math.min(12, Math.round(lb / 1.2))) });
     if (arms.length === 0) return none;
     const margin = Math.max(la, lb) + 8;
     const side = 2 * R + 1;
@@ -801,7 +913,10 @@ export class BracketFinder {
           }
           on /= n; one /= n; two /= n;
           const beside = (one + two) / 2, step = beside - on;
-          if (step < need || one - on < need * 0.6 || two - on < need * 0.6 || beside < paper * FLAT_RATIO * 0.95) { score = 0; break; }
+          /* lighter on both sides, and about as much on each: the fat pieces of the border are
+             dark on one side of any line drawn along them */
+          const less = one < two ? one - on : two - on, more = one < two ? two - on : one - on;
+          if (step < need || less < need * 0.6 || less < more * FLANK_BALANCE || beside < paper * FLAT_RATIO * 0.95) { score = 0; break; }
           /* past the far end, and past the corner, the line must not go on */
           const far = (bilinear(gray, w, cx + tx * (len + 2.5), cy + ty * (len + 2.5)) + bilinear(gray, w, cx + tx * (len + 4.5), cy + ty * (len + 4.5))) / 2;
           const near = (bilinear(gray, w, cx - tx * (heel + 2.5), cy - ty * (heel + 2.5)) + bilinear(gray, w, cx - tx * (heel + 4.5), cy - ty * (heel + 4.5))) / 2;
@@ -814,164 +929,64 @@ export class BracketFinder {
       }
     }
     if (best <= 0) return none;
-    /* one clear place, or none */
-    let sx = 0, sy = 0, sw = 0;
+    /* a best place on the very rim of the search is only the nearest the search could get to
+       something that lies beyond it */
+    if (reach >= 3 && bestDx * bestDx + bestDy * bestDy > (reach - 1) * (reach - 1)) return none;
+    /* The pieces of the border look much like a bracket, and lie just outside one. So of the
+       places that fit about as well as the best, the one furthest in towards the middle of the
+       card is the bracket. */
+    const mid = applyH(H, 0.5, 0.5);
+    const inLen = Math.hypot(mid.x - h0.x, mid.y - h0.y) || 1;
+    const inX = (mid.x - h0.x) / inLen, inY = (mid.y - h0.y) / inLen;
+    let inner = bestDx * inX + bestDy * inY, innerDx = bestDx, innerDy = bestDy;
     for (let dy = -R; dy <= R; dy++) {
       for (let dx = -R; dx <= R; dx++) {
         const f = fits[(dy + R) * side + dx + R];
-        if (f <= 0) continue;
-        const d = Math.hypot(dx - bestDx, dy - bestDy);
-        if (d > 3.5) {
-          if (f >= best * FAINT_RIVAL) return none;
-        } else if (d <= 1.5) {
-          sx += f * dx; sy += f * dy; sw += f;
+        if (f < best * FAINT_RIVAL) continue;
+        const d = Math.hypot(dx - bestDx, dy - bestDy), along = dx * inX + dy * inY;
+        if (d > 3.5 && along > inner) { inner = along; innerDx = dx; innerDy = dy; }
+      }
+    }
+    if (innerDx !== bestDx || innerDy !== bestDy) {
+      /* settle on the best place close to that inner one */
+      let top = 0, tx = innerDx, ty = innerDy;
+      for (let dy = Math.max(-R, innerDy - 2); dy <= Math.min(R, innerDy + 2); dy++) {
+        for (let dx = Math.max(-R, innerDx - 2); dx <= Math.min(R, innerDx + 2); dx++) {
+          const f = fits[(dy + R) * side + dx + R];
+          if (f > top) { top = f; tx = dx; ty = dy; }
         }
+      }
+      bestDx = tx; bestDy = ty;
+      if (reach >= 3 && bestDx * bestDx + bestDy * bestDy > (reach - 1) * (reach - 1)) return none;
+    }
+    let sx = 0, sy = 0, sw = 0;
+    for (let dy = Math.max(-R, bestDy - 2); dy <= Math.min(R, bestDy + 2); dy++) {
+      for (let dx = Math.max(-R, bestDx - 2); dx <= Math.min(R, bestDx + 2); dx++) {
+        const f = fits[(dy + R) * side + dx + R];
+        if (f > 0 && Math.hypot(dx - bestDx, dy - bestDy) <= 1.5) { sx += f * dx; sy += f * dy; sw += f; }
       }
     }
     const fx = p0.x + sx / sw, fy = p0.y + sy / sw;
     const edge = Math.max(EDGE_MARGIN, Math.min(la, lb) * 0.5);
     if (fx < edge || fy < edge || fx > w - 1 - edge || fy > h - 1 - edge) return none;
-    return { p: { x: fx, y: fy }, found: true };
-  }
-
-  /**
-   * Looks for bracket `b` within `reach` of `centre` (or of where the homography puts it). The
-   * homography always supplies the bracket's expected outline.
-   */
-  private locateOne(b: number, H: number[], centre: FinderPoint | null, reach: number): Located {
-    const R = Math.ceil(reach);
-    const [u, v] = BRACKET_UV[b];
-    const du = D.brackets[b].du * D.bracketArmU, dv = D.brackets[b].dv * D.bracketArmV;
-    const h0 = applyH(H, u, v);
-    const ha = applyH(H, u + du, v), hb = applyH(H, u, v + dv);
-    const p0 = centre ?? h0;
-    /* the two arms as the homography draws them: the outline keeps this shape wherever it is tried */
-    const ax = ha.x - h0.x, ay = ha.y - h0.y, bx = hb.x - h0.x, by = hb.y - h0.y;
-    const la = Math.hypot(ax, ay), lb = Math.hypot(bx, by);
-    if (p0.x < -R || p0.y < -R || p0.x > this.w + R || p0.y > this.h + R) return { p: p0, found: false };
-
-    /* samples along each arm (an arm shrunk to under 3 px tells nothing and is left out) */
-    const ox: number[] = [], oy: number[] = [];
-    let nA = 0, nB = 0;
-    if (la >= 3) {
-      nA = Math.max(4, Math.min(9, Math.round(la / 1.6)));
-      for (let k = 0; k < nA; k++) {
-        const t = 0.15 + (k / (nA - 1)) * 0.8;
-        ox.push(ax * t); oy.push(ay * t);
+    /* Inside a bracket's corner there is nothing but paper and pale stripes for a long way. Inside
+       a corner piece of the border there is, an arm-length in, the bracket itself. */
+    const insides = this.insides;
+    let count = 0;
+    for (let i = 0.5; i <= 1.5; i += 0.25) {
+      for (let j = 0.5; j <= 1.5; j += 0.25) {
+        const x = Math.round(fx + ax * i + bx * j), y = Math.round(fy + ay * i + by * j);
+        if (x < rx0 || y < ry0 || x >= rx1 || y >= ry1) continue;
+        insides[count++] = gray[y * w + x];
       }
     }
-    if (lb >= 3) {
-      nB = Math.max(4, Math.min(9, Math.round(lb / 1.6)));
-      for (let k = 0; k < nB; k++) {
-        const t = 0.15 + (k / (nB - 1)) * 0.8;
-        ox.push(bx * t); oy.push(by * t);
-      }
+    if (count >= 12) {
+      /* "ink" here is whatever is clearly darker than the stripes, taken as the darker quarter of what is there */
+      const sorted = insides.subarray(0, count).sort();
+      const stripe = sorted[count >> 2];
+      if (sorted[1] < stripe * INSIDE_DARK) return none;
     }
-    if (nA + nB < 4) return { p: p0, found: false };
-
-    /* A bracket stands alone on bare paper. Points on a ring round the L, a third of an arm (and at
-       least 3 px) out from it, must be free of ink: on the inner side every time; on the outer side
-       nearly every time (seen from low down the border comes close). This is what tells a bracket
-       from woven cloth or wood grain, where an L "fits" by chance. */
-    const ux = la > 0 ? ax / la : 0, uy = la > 0 ? ay / la : 0, vx = lb > 0 ? bx / lb : 0, vy = lb > 0 ? by / lb : 0;
-    const ma = Math.max(3, la * 0.33), mb = Math.max(3, lb * 0.33);
-    const inX: number[] = [], inY: number[] = [], outX: number[] = [], outY: number[] = [];
-    for (const t of [0.35, 0.65, 0.95]) {
-      if (nA) { inX.push(ax * t + vx * mb); inY.push(ay * t + vy * mb); outX.push(ax * t - vx * mb); outY.push(ay * t - vy * mb); }
-      if (nB) { inX.push(bx * t + ux * ma); inY.push(by * t + uy * ma); outX.push(bx * t - ux * ma); outY.push(by * t - uy * ma); }
-    }
-    if (nA) { inX.push(ax + ux * ma); inY.push(ay + uy * ma); outX.push(-ux * ma); outY.push(-uy * ma); }
-    if (nB) { inX.push(bx + vx * mb); inY.push(by + vy * mb); outX.push(-vx * mb); outY.push(-vy * mb); }
-    if (nA && nB) { inX.push((ax + bx) * 0.6); inY.push((ay + by) * 0.6); }
-    /* And further in, for an arm-length and a half each way, there is no printing at all. If the
-       outline has been laid on a piece of the border, the real bracket is in there: lines drawn
-       across that patch in both directions will cross its strokes. */
-    const scanX: number[] = [], scanY: number[] = [];
-    if (nA && nB) {
-      /* lines less than an arm-length apart, so a stroke an arm long cannot slip between them;
-         the first of each set keeps a few pixels clear of this bracket's own arm */
-      const stepsB = Math.max(4, Math.min(14, Math.round(lb * 1.2))), stepsA = Math.max(4, Math.min(14, Math.round(la * 1.2)));
-      for (const fixed of [0.3, 0.65, 1.0, 1.35, 1.7]) {
-        const fa = fixed === 0.3 ? Math.max(0.3, 4 / la) : fixed, fb = fixed === 0.3 ? Math.max(0.3, 4 / lb) : fixed;
-        for (let k = 0; k < stepsB; k++) {
-          const t = 0.45 + (k / (stepsB - 1)) * 1.2;
-          scanX.push(ax * fa + bx * t); scanY.push(ay * fa + by * t);
-        }
-        for (let k = 0; k < stepsA; k++) {
-          const t = 0.45 + (k / (stepsA - 1)) * 1.2;
-          scanX.push(ax * t + bx * fb); scanY.push(ay * t + by * fb);
-        }
-      }
-    }
-
-    const { w, thinWide, ink, rx0, ry0, rx1, ry1 } = this;
-    /* Every place the outline fits is noted, and of all the fits the one furthest in is the
-       bracket: the border's corner pieces and dashes sit right beside the brackets, but always
-       further out along one arm or the other, and inside a bracket there is nothing an L could
-       fit. "How far in" is therefore the lesser of a fit's two distances along the arms. */
-    const cross = ux * vy - uy * vx;
-    const howFarIn = (dx: number, dy: number): number => {
-      if (Math.abs(cross) < 0.15) return (dx * (ux + vx) + dy * (uy + vy)) * 0.5;
-      const alongA = (dx * vy - dy * vx) / cross, alongB = (ux * dy - uy * dx) / cross;
-      return alongA < alongB ? alongA : alongB;
-    };
-    const need = (nA + nB) * 0.72, needA = nA * 0.6, needB = nB * 0.6;
-    const fits = this.fits;
-    let nFits = 0, innermost = -Infinity, inDx = 0, inDy = 0;
-    for (let dy = -R; dy <= R; dy++) {
-      for (let dx = -R; dx <= R; dx++) {
-        if (dx * dx + dy * dy > reach * reach + 1) continue;
-        const cx = p0.x + dx, cy = p0.y + dy;
-        let hitA = 0, hitB = 0;
-        for (let k = 0; k < nA + nB; k++) {
-          const x = Math.round(cx + ox[k]), y = Math.round(cy + oy[k]);
-          if (x < rx0 || y < ry0 || x >= rx1 || y >= ry1) continue;
-          if (thinWide[y * w + x]) { if (k < nA) hitA++; else hitB++; }
-        }
-        if (hitA + hitB < need || hitA < needA || hitB < needB) continue;
-        let dirtyIn = 0, dirtyOut = 0;
-        for (let k = 0; k < inX.length && dirtyIn <= 1; k++) {
-          const x = Math.round(cx + inX[k]), y = Math.round(cy + inY[k]);
-          if (x < rx0 || y < ry0 || x >= rx1 || y >= ry1) continue;
-          if (ink[y * w + x]) dirtyIn++;
-        }
-        if (dirtyIn > 1) continue;
-        for (let k = 0; k < outX.length && dirtyOut <= 3; k++) {
-          const x = Math.round(cx + outX[k]), y = Math.round(cy + outY[k]);
-          if (x < rx0 || y < ry0 || x >= rx1 || y >= ry1) continue;
-          if (ink[y * w + x]) dirtyOut++;
-        }
-        if (dirtyOut > 3) continue;
-        let crossed = 0;
-        for (let k = 0; k < scanX.length && crossed <= MAX_INSIDE_INK; k++) {
-          const x = Math.round(cx + scanX[k]), y = Math.round(cy + scanY[k]);
-          if (x < rx0 || y < ry0 || x >= rx1 || y >= ry1) continue;
-          if (ink[y * w + x]) crossed++;
-        }
-        if (crossed > MAX_INSIDE_INK) continue;
-        if (nFits * 3 + 3 > fits.length) continue;
-        const inward = howFarIn(dx, dy);
-        fits[nFits * 3] = dx; fits[nFits * 3 + 1] = dy; fits[nFits * 3 + 2] = hitA + hitB - dirtyIn - dirtyOut * 0.5;
-        nFits++;
-        if (inward > innermost) { innermost = inward; inDx = dx; inDy = dy; }
-      }
-    }
-    if (nFits === 0) return { p: p0, found: false };
-    /* the fits within a few pixels of the innermost are one bracket: the middle of its best ones */
-    let top = -Infinity;
-    for (let k = 0; k < nFits; k++) {
-      if (Math.hypot(fits[k * 3] - inDx, fits[k * 3 + 1] - inDy) <= SAME_BRACKET_PX && fits[k * 3 + 2] > top) top = fits[k * 3 + 2];
-    }
-    let sx = 0, sy = 0, n = 0;
-    for (let k = 0; k < nFits; k++) {
-      if (Math.hypot(fits[k * 3] - inDx, fits[k * 3 + 1] - inDy) > SAME_BRACKET_PX || fits[k * 3 + 2] < top - 0.5) continue;
-      sx += fits[k * 3]; sy += fits[k * 3 + 1]; n++;
-    }
-    const fx = p0.x + sx / n, fy = p0.y + sy / n;
-    /* hard against the edge of the picture a bracket is cut off or about to be: not trusted */
-    const edge = Math.max(EDGE_MARGIN, Math.min(la, lb) * 0.5);
-    if (fx < edge || fy < edge || fx > this.w - 1 - edge || fy > this.h - 1 - edge) return { p: p0, found: false };
-    return { p: { x: fx, y: fy }, found: true };
+    return { p: { x: fx, y: fy }, found: true, sure: la >= SURE_ARM && lb >= SURE_ARM };
   }
 
   /* ---------- L shapes and rings ---------- */
@@ -980,6 +995,7 @@ export class BracketFinder {
     const { w, h, seenPx, stack } = this;
     const ink = this.thin;
     seenPx.fill(0);
+    this.marks.length = 0;
     const shapes: LShape[] = [];
     const maxSide = Math.max(w, h);
     const maxPixels = Math.max(600, Math.round(maxSide * maxSide * 0.004));
@@ -1016,11 +1032,14 @@ export class BracketFinder {
             }
           }
         }
-        if (n > maxPixels || n < 12) continue;
+        if (n > maxPixels || n < 5) continue;
         const bx = maxX - minX + 1, by = maxY - minY + 1;
-        if (bx > maxBox || by > maxBox || Math.max(bx, by) < 6) continue;
+        if (bx > maxBox || by > maxBox || Math.max(bx, by) < 4) continue;
         /* a bracket never touches the edge of the picture whole */
         if (minX <= 1 || minY <= 1 || maxX >= w - 2 || maxY >= h - 2) continue;
+        /* every small dark mark is kept: a far bracket too small to read as an L is still one of these */
+        if (this.marks.length < MAX_MARKS) this.marks.push({ x: (minX + maxX) / 2, y: (minY + maxY) / 2, size: Math.max(bx, by) });
+        if (n < 12 || Math.max(bx, by) < 6) continue;
         const shape = this.fitL(comp, n);
         if (shape) {
           shapes.push(shape);
@@ -1270,8 +1289,10 @@ export class BracketFinder {
   }
 
   /** Share of ink in a patch of the card, sampled on a grid through the homography; -1 if off-picture. */
-  private inkShare(H: number[], u0: number, u1: number, v0: number, v1: number, nu: number, nv: number): number {
+  /** Share of a patch of the card that is marked (`dark`: that is ink proper); -1 if mostly off the picture. */
+  private inkShare(H: number[], u0: number, u1: number, v0: number, v1: number, nu: number, nv: number, dark = false): number {
     const { w, ink, rx0, ry0, rx1, ry1 } = this;
+    const from = dark ? 2 : 1;
     let hit = 0, total = 0;
     for (let j = 0; j < nv; j++) {
       const v = v0 + ((j + 0.5) / nv) * (v1 - v0);
@@ -1281,7 +1302,7 @@ export class BracketFinder {
         const x = Math.round((H[0] * u + H[1] * v + H[2]) / d), y = Math.round((H[3] * u + H[4] * v + H[5]) / d);
         if (x < rx0 || y < ry0 || x >= rx1 || y >= ry1) continue;
         total++;
-        hit += ink[y * w + x];
+        if (ink[y * w + x] >= from) hit++;
       }
     }
     return total >= nu * nv * 0.7 ? hit / total : -1;
@@ -1321,17 +1342,17 @@ export class BracketFinder {
     }
     const fu = qw * 0.16, fv = qh * 0.16, gu = qw * 0.1, gv = qh * 0.1;
     const frame = Math.max(
-      this.inkShare(H, q.u0 - gu - fu, q.u0 - gu, q.v0 - gv, q.v1 + gv, 3, 10),
-      this.inkShare(H, q.u1 + gu, q.u1 + gu + fu, q.v0 - gv, q.v1 + gv, 3, 10),
-      this.inkShare(H, q.u0 - gu, q.u1 + gu, q.v0 - gv - fv, q.v0 - gv, 10, 3),
-      this.inkShare(H, q.u0 - gu, q.u1 + gu, q.v1 + gv, q.v1 + gv + fv * 0.6, 10, 2),
+      this.inkShare(H, q.u0 - gu - fu, q.u0 - gu, q.v0 - gv, q.v1 + gv, 3, 10, true),
+      this.inkShare(H, q.u1 + gu, q.u1 + gu + fu, q.v0 - gv, q.v1 + gv, 3, 10, true),
+      this.inkShare(H, q.u0 - gu, q.u1 + gu, q.v0 - gv - fv, q.v0 - gv, 10, 3, true),
+      this.inkShare(H, q.u0 - gu, q.u1 + gu, q.v1 + gv, q.v1 + gv + fv * 0.6, 10, 2, true),
     );
     if (frame > 0.2) return null;
     /* clean paper beside the QR block, above it, and along the bottom */
-    const left = this.inkShare(H, q.u0 - qw * 1.3, q.u0 - qw * 0.25, q.v0, q.v1, 8, 8);
-    const right = this.inkShare(H, q.u1 + qw * 0.25, q.u1 + qw * 1.3, q.v0, q.v1, 8, 8);
-    const top = this.inkShare(H, D.cleanTop.u0, D.cleanTop.u1, D.cleanTop.v0, D.cleanTop.v1, 16, 5);
-    const bottom = this.inkShare(H, 0.18, 0.82, 0.74, 0.88, 16, 5);
+    const left = this.inkShare(H, q.u0 - qw * 1.3, q.u0 - qw * 0.25, q.v0, q.v1, 8, 8, true);
+    const right = this.inkShare(H, q.u1 + qw * 0.25, q.u1 + qw * 1.3, q.v0, q.v1, 8, 8, true);
+    const top = this.inkShare(H, D.cleanTop.u0, D.cleanTop.u1, D.cleanTop.v0, D.cleanTop.v1, 16, 5, true);
+    const bottom = this.inkShare(H, 0.18, 0.82, 0.74, 0.88, 16, 5, true);
     const cleans = [left, right, top, bottom].filter((c) => c >= 0);
     if (cleans.length < 3) return null;
     const cleanInk = Math.max(...cleans);
@@ -1497,6 +1518,18 @@ function applyAffine(m: Affine, p: FinderPoint): FinderPoint {
 
 function rank(card: BracketCard): number {
   return card.score + card.arms * 0.05 + (card.seen.every(Boolean) ? 0.2 : 0);
+}
+
+/**
+ * Which of two readings to keep. Between two that check out about equally well the smaller wins:
+ * the brackets lie inside the border, so an outline that takes a piece of the border for a
+ * bracket is always the bigger one.
+ */
+function better(card: BracketCard, than: BracketCard | null): boolean {
+  if (!than) return true;
+  const gain = rank(card) - rank(than);
+  if (Math.abs(gain) > 0.05) return gain > 0;
+  return Math.abs(quadArea(card.vertices)) < Math.abs(quadArea(than.vertices));
 }
 
 /** Sum of squared distances of a set of points from their own best-fit line, from their running sums. */
