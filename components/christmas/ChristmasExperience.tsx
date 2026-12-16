@@ -237,17 +237,31 @@ export default function ChristmasExperience() {
 
   useEffect(() => stop, [stop]);
 
-  /* Background music for the greeting. Browsers refuse sound before a touch, so it starts on the
-     first tap anywhere (the tap on Open camera counts) and rests while the camera scene is up. */
+  /* Background music for the greeting. Modern browsers block audible autoplay before a user
+     gesture, so we try immediately on load, unlock on the first tap/click/key anywhere, and
+     show an honest "Tap for music" prompt on the speaker button while waiting. */
   const [muted, setMuted] = useState(false);
+  const [playing, setPlaying] = useState(false);
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const music = useRef<HTMLAudioElement | null>(null);
   const greeting = !preview && phase.name !== "live";
   useEffect(() => {
     const audio = new Audio(MUSIC_SRC);
     audio.loop = true;
     audio.volume = 0.28;
+    audio.preload = "auto";
+    audio.setAttribute("playsinline", "");
+    const onPlay = () => {
+      setPlaying(true);
+      setAutoplayBlocked(false);
+    };
+    const onPause = () => setPlaying(false);
+    audio.addEventListener("play", onPlay);
+    audio.addEventListener("pause", onPause);
     music.current = audio;
     return () => {
+      audio.removeEventListener("play", onPlay);
+      audio.removeEventListener("pause", onPause);
       audio.pause();
       music.current = null;
     };
@@ -259,17 +273,47 @@ export default function ChristmasExperience() {
       audio.pause();
       return;
     }
-    const events = ["pointerdown", "keydown"] as const;
-    const retry = () => {
+    let cancelled = false;
+    const events = ["click", "touchend", "pointerdown", "keydown"] as const;
+    const detach = () => events.forEach((e) => window.removeEventListener(e, retry, true));
+    const retry = (event: Event) => {
+      if (event.target instanceof Element && event.target.closest(".xmas__sound")) return;
       audio.play().then(
-        () => events.forEach((e) => window.removeEventListener(e, retry)),
-        () => { },
+        () => detach(),
+        () => {},
       );
     };
-    audio.play().catch(() => events.forEach((e) => window.addEventListener(e, retry)));
-    return () => events.forEach((e) => window.removeEventListener(e, retry));
+    audio.play().catch(() => {
+      if (cancelled) return;
+      setAutoplayBlocked(true);
+      events.forEach((e) => window.addEventListener(e, retry, { capture: true }));
+    });
+    return () => {
+      cancelled = true;
+      detach();
+    };
   }, [greeting, muted]);
-  const musicToggle = greeting ? <MusicToggle muted={muted} onToggle={() => setMuted((m) => !m)} /> : null;
+
+  const toggleMusic = useCallback(() => {
+    const audio = music.current;
+    if (!audio) return;
+    if (!playing || muted) {
+      setMuted(false);
+      setAutoplayBlocked(false);
+      audio.play().catch(() => setAutoplayBlocked(true));
+    } else {
+      setMuted(true);
+      audio.pause();
+    }
+  }, [muted, playing]);
+
+  const musicToggle = greeting ? (
+    <MusicToggle
+      muted={muted || !playing}
+      prompt={autoplayBlocked && !muted && !playing}
+      onToggle={toggleMusic}
+    />
+  ) : null;
 
   if (preview) {
     return (
@@ -625,13 +669,20 @@ function Steps() {
   );
 }
 
-function MusicToggle({ muted, onToggle }: { muted: boolean; onToggle: () => void }) {
+function MusicToggle({ muted, prompt, onToggle }: { muted: boolean; prompt?: boolean; onToggle: () => void }) {
   return (
-    <button type="button" className="xmas__sound" aria-pressed={muted} aria-label={muted ? "Turn music on" : "Turn music off"} onClick={onToggle}>
+    <button
+      type="button"
+      className={prompt ? "xmas__sound xmas__sound--prompt" : "xmas__sound"}
+      aria-pressed={!muted}
+      aria-label={muted ? "Turn music on" : "Turn music off"}
+      onClick={onToggle}
+    >
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" />
         {muted ? <path d="M16 9.5l5 5m0-5l-5 5" /> : <path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11" />}
       </svg>
+      {prompt && <span className="xmas__sound-label">Tap for music</span>}
     </button>
   );
 }
