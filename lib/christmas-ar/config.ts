@@ -67,5 +67,7 @@ export const AR = {
    * Facebook Page post URL where customers comment with their captured AR photo.
    * Set NEXT_PUBLIC_FACEBOOK_POST_URL in Vercel/env, or paste the post link directly below.
    */
-  facebookPostUrl: process.env.NEXT_PUBLIC_FACEBOOK_POST_URL ?? "",
+  facebookPostUrl:
+    process.env.NEXT_PUBLIC_FACEBOOK_POST_URL ||
+    "https://www.facebook.com/share/p/1A8qygs2NH/",
 } as const;
