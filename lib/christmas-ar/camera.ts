@@ -2,8 +2,8 @@ const PREFERRED_CONSTRAINTS: MediaStreamConstraints = {
   audio: false,
   video: {
     facingMode: { ideal: "environment" },
-    width: { ideal: 1280 },
-    height: { ideal: 720 },
+    width: { ideal: 1920 },
+    height: { ideal: 1080 },
     /* Soft 30fps target opens the phone's default rear sensor pipeline immediately without
        forcing high-speed 60fps mode negotiation or failing on low-light/throttled sensors. */
     frameRate: { ideal: 30 },

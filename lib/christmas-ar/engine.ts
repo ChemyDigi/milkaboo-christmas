@@ -194,50 +194,70 @@ export class ArEngine {
   }
 
   /**
-   * Captures a crisp JPEG snapshot of the live AR view (~50–90 ms on mobile):
-   * pauses tracking first so JPEG encoding isn't starved by the 60fps vision loop,
-   * stamps the preloaded Milka Boo logo synchronously (zero network wait), and caps
-   * the longest edge to 1440px for fast GPU readback & encoding.
+   * Captures a high-resolution JPEG snapshot of the live AR view:
+   * pauses tracking, temporarily renders the still frame at up to 3× DPR (capped at 3072px)
+   * regardless of adaptive live DPR, stamps the preloaded Milka Boo logo synchronously,
+   * and immediately restores the live rendering pixel ratio.
    */
   async capturePhoto(): Promise<Blob | null> {
     if (this.disposed) return null;
     const { canvas, video } = this.options;
     const ready = video.readyState >= 2 && video.videoWidth > 0;
-    if (!ready || canvas.width === 0 || canvas.height === 0) return null;
+    const cw = canvas.clientWidth;
+    const ch = canvas.clientHeight;
+    if (!ready || cw === 0 || ch === 0) return null;
 
     this.paused = true;
 
-    /* Render one fresh frame synchronously into the WebGL drawing buffer before reading it */
-    this.renderFrame(0);
+    const prevRatio = this.renderer.getPixelRatio();
+    const maxEdge = Math.min(3072, this.renderer.capabilities.maxTextureSize || 3072);
+    const targetRatio = Math.min(maxEdge / Math.max(cw, ch), Math.max(window.devicePixelRatio || 1, 3));
 
-    const maxEdge = 1440;
-    const scale = Math.min(1, maxEdge / Math.max(canvas.width, canvas.height));
     const out = document.createElement("canvas");
-    out.width = Math.max(1, Math.round(canvas.width * scale));
-    out.height = Math.max(1, Math.round(canvas.height * scale));
-    const ctx = out.getContext("2d");
-    if (!ctx) {
-      this.setPaused(false);
-      return null;
-    }
+    try {
+      if (targetRatio > prevRatio) {
+        this.renderer.setPixelRatio(targetRatio);
+        this.renderer.setSize(cw, ch, false);
+      }
+      if (!this.cameraBackdrop.hasFrame()) this.cameraBackdrop.uploadFrame();
 
-    ctx.drawImage(canvas, 0, 0, out.width, out.height);
+      /* Render one fresh high-resolution frame synchronously into the WebGL drawing buffer before reading it */
+      this.renderFrame(0);
 
-    /* Stamp preloaded Milka Boo logo synchronously (never awaits network on shutter tap!) */
-    if (cachedCaptureLogo && cachedCaptureLogo.complete && cachedCaptureLogo.naturalWidth > 0) {
-      const minDim = Math.min(out.width, out.height);
-      const logoH = Math.round(minDim * 0.16);
-      const logoW = Math.round((logoH * cachedCaptureLogo.naturalWidth) / cachedCaptureLogo.naturalHeight);
-      const padX = Math.round(minDim * 0.055);
-      const padY = Math.round(minDim * 0.045);
-      ctx.drawImage(cachedCaptureLogo, padX, padY, logoW, logoH);
+      out.width = canvas.width;
+      out.height = canvas.height;
+      const ctx = out.getContext("2d");
+      if (!ctx) {
+        this.setPaused(false);
+        return null;
+      }
+
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(canvas, 0, 0, out.width, out.height);
+
+      /* Stamp preloaded Milka Boo logo synchronously (never awaits network on shutter tap!) */
+      if (cachedCaptureLogo && cachedCaptureLogo.complete && cachedCaptureLogo.naturalWidth > 0) {
+        const minDim = Math.min(out.width, out.height);
+        const logoH = Math.round(minDim * 0.16);
+        const logoW = Math.round((logoH * cachedCaptureLogo.naturalWidth) / cachedCaptureLogo.naturalHeight);
+        const padX = Math.round(minDim * 0.055);
+        const padY = Math.round(minDim * 0.045);
+        ctx.drawImage(cachedCaptureLogo, padX, padY, logoW, logoH);
+      }
+    } finally {
+      if (this.renderer.getPixelRatio() !== prevRatio) {
+        this.renderer.setPixelRatio(prevRatio);
+        this.renderer.setSize(cw, ch, false);
+        this.renderFrame(0);
+      }
     }
 
     return new Promise((resolve) => {
       out.toBlob((blob) => {
         if (!blob) this.setPaused(false);
         resolve(blob);
-      }, "image/jpeg", 0.9);
+      }, "image/jpeg", 0.96);
     });
   }
 
